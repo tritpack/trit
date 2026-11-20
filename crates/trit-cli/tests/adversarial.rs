@@ -67,6 +67,22 @@ fn multi_chunk_archives_are_bit_identical_across_thread_counts() {
             });
         }
     });
+    std::thread::scope(|scope| {
+        for threads in ["1", "4", "8"] {
+            let archive = dir.path().join(format!("{threads}.trit"));
+            let output = dir.path().join(format!("{threads}.restored"));
+            let raw = &raw;
+            scope.spawn(move || {
+                cargo_bin_cmd!("trit")
+                    .args(["--threads", threads, "-d"])
+                    .arg(archive)
+                    .arg(&output)
+                    .assert()
+                    .success();
+                assert_eq!(&fs::read(output).unwrap(), raw, "--threads {threads}");
+            });
+        }
+    });
     let mut expected = None;
     for threads in ["1", "4", "8"] {
         let archive = dir.path().join(format!("{threads}.trit"));
@@ -82,14 +98,6 @@ fn multi_chunk_archives_are_bit_identical_across_thread_counts() {
         if let Some(expected) = &expected {
             assert_eq!(&encoded, expected, "--threads {threads}");
         } else {
-            let output = dir.path().join("restored");
-            cargo_bin_cmd!("trit")
-                .arg("-d")
-                .arg(&archive)
-                .arg(&output)
-                .assert()
-                .success();
-            assert_eq!(fs::read(output).unwrap(), raw);
             expected = Some(encoded);
         }
     }
@@ -108,18 +116,23 @@ fn corrupt_and_truncated_archives_fail_cleanly_without_publishing_output() {
     let payload_start = HEADER_LEN + CHUNK_FIELDS_LEN;
     let trailer_start = valid.len() - TRAILER_LEN;
     let mut cases = Vec::new();
-    for (name, offset) in [
-        ("header", 10),
-        ("chunk CRC32C", HEADER_LEN + 9),
+    for (name, offset, expected_error) in [
+        ("header", 10, "header CRC32C mismatch"),
+        ("chunk CRC32C", HEADER_LEN + 9, "chunk CRC32C mismatch"),
         (
             "compressed payload",
             payload_start + (trailer_start - payload_start) / 2,
+            "invalid modeled rANS payload",
         ),
-        ("SHA-256 trailer", valid.len() - 1),
+        (
+            "SHA-256 trailer",
+            valid.len() - 1,
+            "trailer SHA-256 mismatch",
+        ),
     ] {
         let mut damaged = valid.clone();
         damaged[offset] ^= 1;
-        cases.push((name.to_owned(), damaged));
+        cases.push((name.to_owned(), damaged, expected_error));
     }
     for cut in [
         0,
@@ -130,9 +143,13 @@ fn corrupt_and_truncated_archives_fail_cleanly_without_publishing_output() {
         trailer_start,
         valid.len() - 1,
     ] {
-        cases.push((format!("truncated at {cut}"), valid[..cut].to_vec()));
+        cases.push((
+            format!("truncated at {cut}"),
+            valid[..cut].to_vec(),
+            "failed to fill whole buffer",
+        ));
     }
-    for (name, damaged) in cases {
+    for (name, damaged, expected_error) in cases {
         fs::write(&archive, damaged).unwrap();
         for threads in ["1", "4", "8"] {
             let result = cargo_bin_cmd!("trit")
@@ -152,6 +169,10 @@ fn corrupt_and_truncated_archives_fail_cleanly_without_publishing_output() {
                 "{name}: {stderr}"
             );
             assert!(stderr.contains("trit:"), "{name}: {stderr}");
+            assert!(
+                stderr.contains(expected_error),
+                "{name}, threads {threads}: expected {expected_error:?}, got {stderr}"
+            );
             assert!(!output.exists(), "{name}: corrupt output was published");
             assert_eq!(
                 fs::read_dir(dir.path()).unwrap().count(),
