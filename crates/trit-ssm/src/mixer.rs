@@ -105,6 +105,15 @@ impl<const N: usize> Mixer<N> {
         self.add(stretch(p1));
     }
 
+    /// Adds one 12-bit probability per input, then [`mix`](Self::mix)es them.
+    #[inline]
+    pub fn mix_probs(&mut self, probs: [u16; N]) -> u16 {
+        assert_eq!(self.added, 0, "mixer inputs already added");
+        self.inputs = probs.map(stretch);
+        self.added = N;
+        self.mix()
+    }
+
     /// Mixes the inputs added since the last update into a 12-bit `P(1)`.
     #[inline]
     pub fn mix(&mut self) -> u16 {
@@ -112,7 +121,8 @@ impl<const N: usize> Mixer<N> {
         let weights = &self.weights[self.context];
         let mut dot = 0i64;
         for (&x, &w) in self.inputs.iter().zip(weights) {
-            dot += i64::from(x) * i64::from(w);
+            // |x| <= 2047 and |w| <= 2^20, so each product fits in an i32.
+            dot += i64::from(x * w);
         }
         let st = (dot + (1 << 15)) >> 16;
         self.pr = squash(st.clamp(-i64::from(STRETCH_MAX), i64::from(STRETCH_MAX)) as i32);
@@ -126,9 +136,9 @@ impl<const N: usize> Mixer<N> {
         let step = i64::from(err) * i64::from(self.learning_rate);
         let weights = &mut self.weights[self.context];
         for (&x, w) in self.inputs.iter().zip(weights) {
-            let delta = (i64::from(x) * step + (1 << 13)) >> 14;
-            *w = (i64::from(*w) + delta).clamp(-i64::from(WEIGHT_LIMIT), i64::from(WEIGHT_LIMIT))
-                as i32;
+            // |delta| <= 2^19 and |w| <= 2^20, so the sum fits in an i32.
+            let delta = ((i64::from(x) * step + (1 << 13)) >> 14) as i32;
+            *w = (*w + delta).clamp(-WEIGHT_LIMIT, WEIGHT_LIMIT);
         }
         self.added = 0;
     }

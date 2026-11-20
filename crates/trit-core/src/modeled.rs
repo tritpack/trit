@@ -43,11 +43,13 @@ impl Pipeline {
     ) -> Result<bool, E> {
         self.mixer
             .set_context(mixer_context(ctx.bits_seen, self.matches.match_len()));
-        self.mixer.add_prob(self.order0.p1(ctx));
-        self.mixer.add_prob(self.order2.p1(ctx));
-        self.mixer.add_prob(self.order1.p1(ctx));
-        self.mixer.add_prob(self.matches.p1(ctx));
-        let bit = code(self.mixer.mix())?;
+        let p1 = self.mixer.mix_probs([
+            self.order0.p1(ctx),
+            self.order2.p1(ctx),
+            self.order1.p1(ctx),
+            self.matches.p1(ctx),
+        ]);
+        let bit = code(p1)?;
         self.mixer.update(bit);
         self.order0.update(bit);
         self.order2.update(bit);
