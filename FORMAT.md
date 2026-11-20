@@ -1,20 +1,21 @@
-# .trit format, version 1.1
+# .trit format, version 1.2
 
 All framing integers are unsigned and big-endian, with no alignment or padding.
-Writers emit 1.1. Readers accept major 1, minor 0 or 1 and apply the same mode
-rules to both, including modeled mode under a 1.0 header. Historical 1.0 writers
-emitted only stored chunks.
+Readers accept major 1, minor 0 through 2. Versions 1.0 and 1.1 apply the same
+mode rules, including baseline modeled mode under a 1.0 header. Historical 1.0
+writers emitted only stored chunks. Writers emit 1.1 unless the archive contains
+at least one SSM-modeled chunk, in which case they emit 1.2.
 
 ## Header (46 bytes)
 
 | Field | Bytes | Value |
 | --- | ---: | --- |
 | Magic | 4 | ASCII `TRIT` |
-| Major, minor | 2 | One byte each: 1, 1 |
-| Flags | 2 | Zero; reserved |
+| Major, minor | 2 | One byte each: 1, then 0–2 |
+| Flags | 2 | Zero in 1.0 and 1.1; bit 0 (`SSM`) set in 1.2; all other bits zero |
 | Chunk log2 | 1 | Maximum chunk size is `2^chunk_log2` bytes (0–22, default 22) |
-| Model ID | 1 | Zero |
-| Weights hash | 32 | All zero |
+| Model ID | 1 | Zero in 1.0 and 1.1; 1 (ternary micro-SSM arch v1) in 1.2 |
+| Weights hash | 32 | All zero in 1.0 and 1.1; SHA-256 of the whole external `.tssm` file in 1.2 |
 | Header CRC32C | 4 | CRC32C (Castagnoli) of the preceding 42 bytes |
 
 ## Chunk (repeated)
@@ -22,17 +23,17 @@ emitted only stored chunks.
 | Field | Bytes | Value |
 | --- | ---: | --- |
 | Raw length | 4 | 1 to the maximum chunk size, inclusive |
-| Mode | 1 | Zero for stored; 1 for modeled |
+| Mode | 1 | 0 for stored; 1 for baseline modeled; 2 for SSM-modeled |
 | Payload length | 4 | Equal to raw length for stored; nonzero and less than raw length for modeled |
 | Raw CRC32C | 4 | CRC32C of the uncompressed chunk |
 | Payload | Payload length | Unmodified bytes for stored; rANS stream for modeled |
 
 The encoder fills each chunk to its maximum size except for the last.
-Readers also accept shorter intermediate chunks and mixtures of both modes.
+Readers also accept shorter intermediate chunks.
 Decoders reject unsupported header fields and chunk modes, zero or oversized
 lengths, unequal stored lengths, and checksum mismatches.
 
-Modeled chunks reset all models and mixer weights. Bits are MSB first. Mixer
+Modeled chunks reset all models and mixer weights. Bits are MSB first. Baseline mixer
 inputs, in order, are Order0, Order2 with its default table bits, ByteToBit<Order1>,
 and HashMatchModel with its default configuration. The byte predictor runs once
 per byte through the adapter. The four-input mixer uses the default learning
@@ -43,7 +44,20 @@ rANS encodes these decisions in reverse order. The payload is the single-state
 trit-rans stream (little-endian initial state followed by renormalization bytes).
 Decoding runs forward for exactly raw length times eight bits and requires valid
 rANS termination with no unused bytes. Stored is chosen whenever modeled bytes
-would not be smaller. The model ID remains baseline zero with a zero weights hash.
+would not be smaller.
+
+Mode 2 replaces only the third mixer input with `ByteToBit<TernarySsm>`;
+see [FORMAT-TSSM.md](FORMAT-TSSM.md) for the weights and integer predictor.
+The adapter, remaining models, mixer and rANS stream are identical to mode 1.
+The external weights are not embedded. To decode a mode-2 chunk the reader
+requires a 1.2 header with the SSM flag and model ID 1, and weights matching the
+full header hash. Missing or mismatched weights are invalid data; the reader
+reports the expected hash. Modes 0 and 1 use the same rules as in 1.1.
+
+Without weights, the writer tries only mode 1, falling back to mode 0. With
+weights, it tries only mode 2, falling back to mode 0. If no mode-2 chunk is
+smaller than stored (including empty input), the writer emits a 1.1 header
+with zero flags, model ID and weights hash. Such archives need no weights.
 
 ## Trailer (41 bytes)
 

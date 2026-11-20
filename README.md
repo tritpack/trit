@@ -3,7 +3,8 @@
 `trit` is a deterministic, lossless file-compression workspace. This
 codec combines adaptive predictors, an LZ77 match model, a fixed-point mixer,
 and rANS coding. Independent chunks fall back to stored bytes when modeling
-does not reduce their size. The writer emits v1.1; the reader also accepts v1.0.
+does not reduce their size. By default the writer emits v1.1, unchanged from
+the baseline codec. The reader accepts v1.0 through v1.2.
 
 ```sh
 cargo build --locked --release -p trit-cli
@@ -19,6 +20,12 @@ thread holds its own model state.
 Decoding verifies every chunk and the complete output before publishing the
 file. Exit codes are 0 for success, 1 for I/O or format errors, and 2 for
 invalid arguments.
+
+Use `--weights byte.tssm` on both commands to try the ternary SSM codec
+and decode its archives. A v1.2 archive stores the weights' SHA-256, not the
+weights themselves; decoding SSM chunks requires the same file. If no SSM
+chunk is smaller than stored, compression still emits v1.1 and the archive
+can be decoded without weights. See [the training toolkit](tools/tssm-train).
 
 See [the v1 format](FORMAT.md). Run `cargo test --locked --workspace`
 for round trips, golden archive hashes, and corruption tests. CI runs the

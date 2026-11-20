@@ -70,6 +70,7 @@ scan. Consequently QAT is a training surrogate, not the integer reference;
 use exact-integer evaluation before judging compression quality. Requant-pair
 approximation can also introduce small differences from the absmean scale.
 
-`trit --weights byte.tssm` integration arrives in **PR D**, not this toolkit.
-No real trained weights are included. CPU tests verify the exporter against an
-independent Python parser and the existing Rust loader; no GPU is needed.
+`trit --weights byte.tssm` accepts exported weights. The benchmark includes a
+small CPU-trained smoke model, not a production model. CPU tests verify the
+exporter against an independent Python parser and the Rust loader; no GPU is
+needed.
