@@ -1,5 +1,6 @@
 import hashlib
 import importlib.util
+import math
 from pathlib import Path
 import struct
 import subprocess
@@ -251,3 +252,25 @@ def test_integer_eval_api(tmp_path, monkeypatch):
     path.write_bytes(b'')
     with pytest.raises(ValueError, match='empty'):
         evaluation.integer_bpb('weights.tssm', [path])
+
+
+def test_real_integer_eval(tmp_path):
+    import int_ref
+    spec = importlib.util.spec_from_file_location('tssm_eval_real', ROOT/'tools/tssm-train/eval.py')
+    evaluation = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(evaluation)
+    weights = tmp_path/'exported.tssm'
+    weights.write_bytes(export_model(Model(Config(d_model=32, expand=1, layers=1))))
+    first, second = tmp_path/'first', tmp_path/'second'
+    first.write_bytes(b'ab\x00c')
+    second.write_bytes(b'xy\xff')
+    for model_path in [weights, ROOT/'crates/trit-ssm/tests/data/tiny.tssm']:
+        predictor = int_ref.TernarySsm(int_ref.load_tssm(model_path))
+        bits, count = 0., 0
+        for path in [first, second]:
+            predictor.reset()
+            for byte in path.read_bytes():
+                bits -= math.log2(int(predictor.predict()[byte])/65536)
+                predictor.update(byte)
+                count += 1
+        assert evaluation.integer_bpb(model_path, [first, second]) == bits/count
