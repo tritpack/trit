@@ -17,14 +17,17 @@
 mod adapter;
 mod counter;
 pub mod fixed;
+pub mod micro_ssm;
 mod mixer;
 mod models;
 pub mod qmath;
+pub mod softmax;
 pub mod ternary;
 pub mod tssm;
 
 pub use adapter::ByteToBit;
 pub use counter::Counter;
+pub use micro_ssm::TernarySsm;
 pub use mixer::{
     DEFAULT_LEARNING_RATE, MATCH_BUCKETS, MIXER_CONTEXTS, Mixer, match_bucket, mixer_context,
 };
