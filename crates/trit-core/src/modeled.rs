@@ -12,7 +12,7 @@ pub(crate) struct Pipeline {
     order2: Order2,
     order1: ByteToBit<Order1>,
     matches: HashMatchModel,
-    mixer: Mixer,
+    mixer: Mixer<4>,
     probabilities: Vec<u16>,
 }
 
@@ -23,7 +23,7 @@ impl Pipeline {
             order2: Order2::new(Order2::DEFAULT_TABLE_BITS),
             order1: ByteToBit::new(Order1::new()),
             matches: HashMatchModel::new(),
-            mixer: Mixer::new(4, MIXER_CONTEXTS, DEFAULT_LEARNING_RATE),
+            mixer: Mixer::new(MIXER_CONTEXTS, DEFAULT_LEARNING_RATE),
             probabilities: Vec::new(),
         }
     }
@@ -60,6 +60,7 @@ impl Pipeline {
         self.reset();
         let mut probabilities = std::mem::take(&mut self.probabilities);
         probabilities.clear();
+        probabilities.reserve(raw.len() * 8);
         for (byte_index, &byte) in raw.iter().enumerate() {
             for bits_seen in 0..8 {
                 let ctx = BitCtx {
@@ -78,7 +79,7 @@ impl Pipeline {
                 .unwrap();
             }
         }
-        let mut encoder = RansEncoder::new();
+        let mut encoder = RansEncoder::with_capacity(raw.len());
         for (index, &p1) in probabilities.iter().enumerate().rev() {
             BitEncoder::encode_bit(
                 &mut encoder,

@@ -7,13 +7,15 @@ use crate::{BitCtx, BitModel, BytePredictor};
 /// bit first.
 ///
 /// [`BytePredictor::predict`] runs once per byte, at the first bit. Its
-/// distribution is turned into prefix sums, and each node probability is the
-/// mass of the one-branch over the mass of the node, so every bit costs O(1).
+/// distribution is summed into the masses of every tree node, and each node
+/// probability is the mass of the one-branch over the mass of the node, so
+/// every bit costs O(1).
 /// [`BytePredictor::update`] runs once the eighth bit is known.
 pub struct ByteToBit<P> {
     predictor: P,
-    /// `cum[i]` is the total frequency of bytes below `i`; `cum[256] = 65536`.
-    cum: [u32; 257],
+    /// Heap-ordered node masses: `mass[256 + b]` is the frequency of byte
+    /// `b`, `mass[n] = mass[2n] + mass[2n + 1]`, and `mass[1] = 65536`.
+    mass: [u32; 512],
     /// Bits of the current byte seen so far, behind a leading one.
     partial: u32,
     fresh: bool,
@@ -23,7 +25,7 @@ impl<P: BytePredictor> ByteToBit<P> {
     pub fn new(predictor: P) -> Self {
         Self {
             predictor,
-            cum: [0; 257],
+            mass: [0; 512],
             partial: 1,
             fresh: false,
         }
@@ -47,12 +49,18 @@ impl<P: BytePredictor> ByteToBit<P> {
     fn load_distribution(&mut self) {
         let dist = self.predictor.predict();
         debug_assert!(crate::is_valid_dist(dist));
-        let mut total = 0u32;
-        for (sym, &freq) in dist.iter().enumerate() {
-            self.cum[sym] = total;
-            total += u32::from(freq);
+        for (leaf, &freq) in self.mass[256..].iter_mut().zip(dist) {
+            *leaf = u32::from(freq);
         }
-        self.cum[256] = total;
+        let mut width = 128;
+        while width > 0 {
+            // Level `width..2 * width` sums its children in `2 * width..4 * width`.
+            let (parents, children) = self.mass.split_at_mut(2 * width);
+            for (parent, pair) in parents[width..].iter_mut().zip(children.as_chunks::<2>().0) {
+                *parent = pair[0] + pair[1];
+            }
+            width /= 2;
+        }
         self.fresh = true;
     }
 }
@@ -67,13 +75,9 @@ impl<P: BytePredictor> BitModel for ByteToBit<P> {
         if !self.fresh {
             self.load_distribution();
         }
-        let depth = 31 - self.partial.leading_zeros();
-        let width = 256u32 >> depth;
-        let lo = ((self.partial - (1 << depth)) * width) as usize;
-        let mid = lo + (width / 2) as usize;
-        let hi = lo + width as usize;
-        let node = self.cum[hi] - self.cum[lo];
-        let ones = self.cum[hi] - self.cum[mid];
+        let node_index = (self.partial & 0xFF) as usize;
+        let node = self.mass[node_index];
+        let ones = self.mass[2 * node_index + 1];
         clamp_prob((ones * u32::from(PROB_ONE) + node / 2) / node)
     }
 

@@ -2,7 +2,9 @@ use std::io::{self, Read};
 
 use proptest::prelude::*;
 use sha2::{Digest, Sha256};
-use trit_core::{compress, compress_with_chunk_log2, decompress};
+use trit_core::{
+    compress, compress_with_chunk_log2, compress_with_threads, decompress, decompress_with_threads,
+};
 
 #[path = "../../../tests/fixtures/mod.rs"]
 mod fixtures;
@@ -109,6 +111,43 @@ fn short_reads_do_not_change_chunk_boundaries() {
     compress_with_chunk_log2(bytes.as_slice(), &mut a, 5).unwrap();
     compress_with_chunk_log2(ShortReads(&bytes), &mut b, 5).unwrap();
     assert_eq!(a, b);
+}
+
+#[test]
+fn every_thread_count_writes_the_same_archive() {
+    let mut raw = fixtures::seeded_bytes(5000);
+    raw.extend(
+        "trit: bit-exact round trips. Καλημέρα!\n"
+            .repeat(200)
+            .bytes(),
+    );
+    raw.extend(b"abcd".repeat(3000));
+    for chunk_log2 in [9, 12, 22] {
+        let mut expected = Vec::new();
+        compress_with_chunk_log2(raw.as_slice(), &mut expected, chunk_log2).unwrap();
+        for threads in [0, 2, 3, 8] {
+            let mut archive = Vec::new();
+            compress_with_threads(raw.as_slice(), &mut archive, chunk_log2, threads).unwrap();
+            assert_eq!(
+                archive, expected,
+                "chunk_log2 {chunk_log2}, {threads} threads"
+            );
+            let mut output = Vec::new();
+            decompress_with_threads(archive.as_slice(), &mut output, threads).unwrap();
+            assert_eq!(output, raw, "chunk_log2 {chunk_log2}, {threads} threads");
+        }
+    }
+}
+
+#[test]
+fn threaded_fixtures_match_golden_archives() {
+    for (name, raw) in fixtures::samples() {
+        let mut sequential = Vec::new();
+        compress(raw.as_slice(), &mut sequential).unwrap();
+        let mut threaded = Vec::new();
+        compress_with_threads(raw.as_slice(), &mut threaded, 22, 4).unwrap();
+        assert_eq!(threaded, sequential, "{name}");
+    }
 }
 
 proptest! {

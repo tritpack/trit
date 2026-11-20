@@ -32,42 +32,37 @@ pub const fn mixer_context(bits_seen: u8, match_len: usize) -> usize {
 const WEIGHT_ONE: i32 = 1 << 16;
 const WEIGHT_LIMIT: i32 = 16 * WEIGHT_ONE;
 
-/// Single-layer logistic mixer with selectable weight sets.
+/// Single-layer logistic mixer of `N` inputs with selectable weight sets.
 ///
 /// Per bit: [`set_context`](Self::set_context), one [`add`](Self::add) per
 /// input, [`mix`](Self::mix), then [`update`](Self::update) with the coded
 /// bit. All arithmetic is integer, so the output is identical on every
 /// platform.
 #[derive(Clone, Debug)]
-pub struct Mixer {
-    n_inputs: usize,
-    n_contexts: usize,
-    weights: Vec<i32>,
-    inputs: Vec<i32>,
+pub struct Mixer<const N: usize> {
+    weights: Vec<[i32; N]>,
+    inputs: [i32; N],
+    added: usize,
     context: usize,
     pr: u16,
     learning_rate: i32,
 }
 
-impl Mixer {
-    /// `n_contexts` weight sets of `n_inputs` weights each. Weights start at
-    /// `1 / n_inputs`, so the first prediction averages the inputs' logits.
+impl<const N: usize> Mixer<N> {
+    /// `n_contexts` weight sets of `N` weights each. Weights start at
+    /// `1 / N`, so the first prediction averages the inputs' logits.
     /// `learning_rate` scales each step; [`DEFAULT_LEARNING_RATE`] suits
     /// most uses.
-    pub fn new(n_inputs: usize, n_contexts: usize, learning_rate: i32) -> Self {
-        assert!(
-            n_inputs > 0 && n_contexts > 0,
-            "mixer needs inputs and contexts"
-        );
+    pub fn new(n_contexts: usize, learning_rate: i32) -> Self {
+        assert!(N > 0 && n_contexts > 0, "mixer needs inputs and contexts");
         assert!(
             (1..=1024).contains(&learning_rate),
             "learning rate out of range"
         );
         let mut mixer = Self {
-            n_inputs,
-            n_contexts,
-            weights: vec![0; n_inputs * n_contexts],
-            inputs: Vec::with_capacity(n_inputs),
+            weights: vec![[0; N]; n_contexts],
+            inputs: [0; N],
+            added: 0,
             context: 0,
             pr: 2048,
             learning_rate,
@@ -78,29 +73,30 @@ impl Mixer {
 
     /// Restores the initial weights and clears pending inputs.
     pub fn reset(&mut self) {
-        let w = WEIGHT_ONE / self.n_inputs as i32;
-        self.weights.fill(w);
-        self.inputs.clear();
+        let w = WEIGHT_ONE / N as i32;
+        self.weights.fill([w; N]);
+        self.added = 0;
         self.context = 0;
         self.pr = 2048;
     }
 
-    pub fn n_inputs(&self) -> usize {
-        self.n_inputs
+    pub const fn n_inputs(&self) -> usize {
+        N
     }
 
     /// Selects the weight set for the next [`mix`](Self::mix).
     #[inline]
     pub fn set_context(&mut self, context: usize) {
-        assert!(context < self.n_contexts, "mixer context out of range");
+        assert!(context < self.weights.len(), "mixer context out of range");
         self.context = context;
     }
 
     /// Adds an input in the stretch domain; it is clamped to `-2047..=2047`.
     #[inline]
     pub fn add(&mut self, st: i32) {
-        assert!(self.inputs.len() < self.n_inputs, "too many mixer inputs");
-        self.inputs.push(st.clamp(-STRETCH_MAX, STRETCH_MAX));
+        assert!(self.added < N, "too many mixer inputs");
+        self.inputs[self.added] = st.clamp(-STRETCH_MAX, STRETCH_MAX);
+        self.added += 1;
     }
 
     /// Adds a 12-bit probability as an input.
@@ -110,36 +106,31 @@ impl Mixer {
     }
 
     /// Mixes the inputs added since the last update into a 12-bit `P(1)`.
+    #[inline]
     pub fn mix(&mut self) -> u16 {
-        assert_eq!(self.inputs.len(), self.n_inputs, "missing mixer inputs");
-        let dot: i64 = self
-            .inputs
-            .iter()
-            .zip(self.set())
-            .map(|(&x, &w)| i64::from(x) * i64::from(w))
-            .sum();
+        assert_eq!(self.added, N, "missing mixer inputs");
+        let weights = &self.weights[self.context];
+        let mut dot = 0i64;
+        for (&x, &w) in self.inputs.iter().zip(weights) {
+            dot += i64::from(x) * i64::from(w);
+        }
         let st = (dot + (1 << 15)) >> 16;
         self.pr = squash(st.clamp(-i64::from(STRETCH_MAX), i64::from(STRETCH_MAX)) as i32);
         self.pr
     }
 
     /// Trains the selected weight set toward `bit` and clears the inputs.
+    #[inline]
     pub fn update(&mut self, bit: bool) {
         let err = (i32::from(bit) << 12) - i32::from(self.pr);
         let step = i64::from(err) * i64::from(self.learning_rate);
-        let start = self.context * self.n_inputs;
-        let weights = &mut self.weights[start..start + self.n_inputs];
-        for (w, &x) in weights.iter_mut().zip(&self.inputs) {
+        let weights = &mut self.weights[self.context];
+        for (&x, w) in self.inputs.iter().zip(weights) {
             let delta = (i64::from(x) * step + (1 << 13)) >> 14;
             *w = (i64::from(*w) + delta).clamp(-i64::from(WEIGHT_LIMIT), i64::from(WEIGHT_LIMIT))
                 as i32;
         }
-        self.inputs.clear();
-    }
-
-    fn set(&self) -> &[i32] {
-        let start = self.context * self.n_inputs;
-        &self.weights[start..start + self.n_inputs]
+        self.added = 0;
     }
 }
 
@@ -157,7 +148,7 @@ mod tests {
 
     #[test]
     fn starts_by_averaging_logits() {
-        let mut m = Mixer::new(2, 1, DEFAULT_LEARNING_RATE);
+        let mut m = Mixer::<2>::new(1, DEFAULT_LEARNING_RATE);
         m.add_prob(3000);
         m.add_prob(3000);
         let p = m.mix();
@@ -166,7 +157,7 @@ mod tests {
 
     #[test]
     fn learns_to_trust_the_good_input() {
-        let mut m = Mixer::new(2, 1, DEFAULT_LEARNING_RATE);
+        let mut m = Mixer::<2>::new(1, DEFAULT_LEARNING_RATE);
         let mut seed = 7u32;
         for _ in 0..20_000 {
             seed ^= seed << 13;
@@ -186,7 +177,7 @@ mod tests {
 
     #[test]
     fn weight_sets_are_independent() {
-        let mut m = Mixer::new(1, 2, DEFAULT_LEARNING_RATE);
+        let mut m = Mixer::<1>::new(2, DEFAULT_LEARNING_RATE);
         for _ in 0..1000 {
             m.set_context(1);
             m.add_prob(3000);
@@ -204,7 +195,7 @@ mod tests {
 
     #[test]
     fn saturated_inputs_stay_in_range() {
-        let mut m = Mixer::new(3, 1, 1024);
+        let mut m = Mixer::<3>::new(1, 1024);
         for i in 0..10_000 {
             for _ in 0..3 {
                 m.add(i32::MAX);

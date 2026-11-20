@@ -33,6 +33,39 @@ fn round_trips_every_fixture() {
 }
 
 #[test]
+fn threads_flag_writes_identical_archives() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("source");
+    let raw = "trit: bit-exact round trips.\n".repeat(400).into_bytes();
+    fs::write(&source, &raw).unwrap();
+    let mut archives = Vec::new();
+    for threads in ["1", "0", "4"] {
+        let archive = dir.path().join(format!("{threads}.trit"));
+        let output = dir.path().join(format!("{threads}.out"));
+        cargo_bin_cmd!("trit")
+            .args(["--threads", threads, "-c"])
+            .arg(&source)
+            .arg(&archive)
+            .assert()
+            .success();
+        cargo_bin_cmd!("trit")
+            .args(["-d"])
+            .arg(&archive)
+            .arg(&output)
+            .args(["--threads", threads])
+            .assert()
+            .success();
+        assert_eq!(fs::read(output).unwrap(), raw);
+        archives.push(fs::read(archive).unwrap());
+    }
+    assert!(archives.iter().all(|a| *a == archives[0]));
+    cargo_bin_cmd!("trit")
+        .args(["--threads", "x", "-c", "a", "b"])
+        .assert()
+        .code(2);
+}
+
+#[test]
 fn corruption_discovered_in_the_trailer_leaves_no_partial_file() {
     let dir = tempdir().unwrap();
     let source = dir.path().join("source");

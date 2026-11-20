@@ -5,6 +5,7 @@ mod modeled;
 use std::io::{self, Read, Write};
 
 use crc32c::crc32c;
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use trit_ssm::BASELINE_MODEL_ID;
 
@@ -26,12 +27,27 @@ pub fn compress(input: impl Read, output: impl Write) -> io::Result<()> {
 
 /// Like [compress], with a maximum chunk size of `2^chunk_log2` bytes.
 pub fn compress_with_chunk_log2(
+    input: impl Read,
+    output: impl Write,
+    chunk_log2: u8,
+) -> io::Result<()> {
+    compress_with_threads(input, output, chunk_log2, 1)
+}
+
+/// Like [compress_with_chunk_log2], modeling up to `threads` chunks at once.
+///
+/// `threads == 0` uses one thread per available core. The archive is
+/// byte-identical for every thread count. Each thread holds its own model
+/// state and up to two chunk buffers.
+pub fn compress_with_threads(
     mut input: impl Read,
     mut output: impl Write,
     chunk_log2: u8,
+    threads: usize,
 ) -> io::Result<()> {
     let max_chunk = chunk_size(chunk_log2)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid chunk_log2"))?;
+    let mut workers = Workers::new(threads)?;
 
     let mut header = [0; HEADER_LEN];
     header[..4].copy_from_slice(MAGIC);
@@ -42,34 +58,56 @@ pub fn compress_with_chunk_log2(
     output.write_all(&header)?;
     output.write_all(&crc32c(&header).to_be_bytes())?;
 
-    let mut chunk = vec![0; max_chunk];
+    let mut jobs: Vec<EncodeJob> = Vec::new();
     let mut sha = Sha256::new();
     let mut total_len = 0;
-    let mut pipeline = modeled::Pipeline::new();
     loop {
-        let len = fill_chunk(&mut input, &mut chunk)?;
-        if len == 0 {
+        let mut batch = 0;
+        while batch < workers.width() {
+            if jobs.len() == batch {
+                jobs.push(EncodeJob::default());
+            }
+            let job = &mut jobs[batch];
+            job.raw.resize(max_chunk, 0);
+            let len = fill_chunk(&mut input, &mut job.raw)?;
+            job.raw.truncate(len);
+            if len == 0 {
+                break;
+            }
+            batch += 1;
+        }
+        if batch == 0 {
             break;
         }
-        let payload = &chunk[..len];
-        total_len = add_length(total_len, len)?;
-        sha.update(payload);
 
-        let modeled = pipeline.encode(payload);
-        let (mode, encoded) = if modeled.len() < len {
-            (MODELED, modeled.as_slice())
-        } else {
-            (STORED, payload)
-        };
+        workers.run(&mut jobs[..batch], |pipeline, job| {
+            job.modeled = pipeline.encode(&job.raw);
+        });
 
-        let len_bytes = (len as u32).to_be_bytes();
-        let mut frame = [0; 4 + FRAME_FIELDS_LEN];
-        frame[..4].copy_from_slice(&len_bytes);
-        frame[4] = mode;
-        frame[5..9].copy_from_slice(&(encoded.len() as u32).to_be_bytes());
-        frame[9..13].copy_from_slice(&crc32c(payload).to_be_bytes());
-        output.write_all(&frame)?;
-        output.write_all(encoded)?;
+        for job in &jobs[..batch] {
+            let payload = job.raw.as_slice();
+            let len = payload.len();
+            total_len = add_length(total_len, len)?;
+            sha.update(payload);
+
+            let (mode, encoded) = if job.modeled.len() < len {
+                (MODELED, job.modeled.as_slice())
+            } else {
+                (STORED, payload)
+            };
+
+            let len_bytes = (len as u32).to_be_bytes();
+            let mut frame = [0; 4 + FRAME_FIELDS_LEN];
+            frame[..4].copy_from_slice(&len_bytes);
+            frame[4] = mode;
+            frame[5..9].copy_from_slice(&(encoded.len() as u32).to_be_bytes());
+            frame[9..13].copy_from_slice(&crc32c(payload).to_be_bytes());
+            output.write_all(&frame)?;
+            output.write_all(encoded)?;
+        }
+        if batch < workers.width() {
+            break;
+        }
     }
 
     let mut trailer = [0; 41];
@@ -83,53 +121,182 @@ pub fn compress_with_chunk_log2(
 ///
 /// The writer can receive verified chunks before a later error. Use a
 /// temporary destination if output must only become visible on success.
-pub fn decompress(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
+pub fn decompress(input: impl Read, output: impl Write) -> io::Result<()> {
+    decompress_with_threads(input, output, 1)
+}
+
+/// Like [decompress], decoding up to `threads` chunks at once.
+///
+/// `threads == 0` uses one thread per available core. Output, error order and
+/// the verified chunks written before an error match [decompress].
+pub fn decompress_with_threads(
+    mut input: impl Read,
+    mut output: impl Write,
+    threads: usize,
+) -> io::Result<()> {
     let max_chunk = read_header(&mut input)?;
+    let mut workers = Workers::new(threads)?;
+    let mut jobs: Vec<DecodeJob> = Vec::new();
     let mut sha = Sha256::new();
     let mut total_len = 0;
-    let mut chunk = Vec::new();
-    let mut payload = Vec::new();
-    let mut pipeline = modeled::Pipeline::new();
 
     loop {
-        let mut raw_len_bytes = [0; 4];
-        input.read_exact(&mut raw_len_bytes[..1])?;
-        if raw_len_bytes[0] == END {
+        let mut batch = 0;
+        let mut stop = Ok(false);
+        while batch < workers.width() {
+            if jobs.len() == batch {
+                jobs.push(DecodeJob::default());
+            }
+            match read_frame(&mut input, max_chunk, &mut jobs[batch]) {
+                Ok(true) => batch += 1,
+                end_or_error => {
+                    stop = end_or_error.map(|_| true);
+                    break;
+                }
+            }
+        }
+
+        workers.run(&mut jobs[..batch], |pipeline, job| {
+            job.result = if job.mode == MODELED {
+                pipeline.decode(&job.payload, &mut job.chunk)
+            } else {
+                Ok(())
+            };
+        });
+
+        for job in &mut jobs[..batch] {
+            std::mem::replace(&mut job.result, Ok(()))?;
+            if crc32c(&job.chunk) != job.raw_crc {
+                return Err(invalid("chunk CRC32C mismatch"));
+            }
+            total_len = add_length(total_len, job.chunk.len())?;
+            sha.update(&job.chunk);
+            output.write_all(&job.chunk)?;
+        }
+        if stop? {
             return verify_trailer(&mut input, total_len, sha);
         }
-        input.read_exact(&mut raw_len_bytes[1..])?;
-        let raw_len = u32::from_be_bytes(raw_len_bytes) as usize;
-        if raw_len == 0 || raw_len > max_chunk {
-            return Err(invalid("invalid raw chunk length"));
-        }
+    }
+}
 
-        let fields = read_array::<FRAME_FIELDS_LEN>(&mut input)?;
-        if fields[0] != STORED && fields[0] != MODELED {
-            return Err(invalid("unsupported chunk mode"));
-        }
-        let comp_len = u32::from_be_bytes(fields[1..5].try_into().unwrap());
-        if fields[0] == STORED && comp_len as usize != raw_len {
-            return Err(invalid("stored chunk lengths do not match"));
-        }
-        if fields[0] == MODELED && (comp_len == 0 || comp_len as usize >= raw_len) {
-            return Err(invalid("invalid modeled chunk length"));
-        }
-        let raw_crc = u32::from_be_bytes(fields[5..9].try_into().unwrap());
+#[derive(Default)]
+struct EncodeJob {
+    raw: Vec<u8>,
+    modeled: Vec<u8>,
+}
 
-        chunk.resize(raw_len, 0);
-        if fields[0] == STORED {
-            input.read_exact(&mut chunk)?;
-        } else {
-            payload.resize(comp_len as usize, 0);
-            input.read_exact(&mut payload)?;
-            pipeline.decode(&payload, &mut chunk)?;
+struct DecodeJob {
+    mode: u8,
+    raw_crc: u32,
+    payload: Vec<u8>,
+    chunk: Vec<u8>,
+    result: io::Result<()>,
+}
+
+impl Default for DecodeJob {
+    fn default() -> Self {
+        Self {
+            mode: STORED,
+            raw_crc: 0,
+            payload: Vec::new(),
+            chunk: Vec::new(),
+            result: Ok(()),
         }
-        if crc32c(&chunk) != raw_crc {
-            return Err(invalid("chunk CRC32C mismatch"));
+    }
+}
+
+/// Reads one frame into `job`, decoding stored chunks in place. Returns
+/// `false` at the end marker.
+fn read_frame(input: &mut impl Read, max_chunk: usize, job: &mut DecodeJob) -> io::Result<bool> {
+    let mut raw_len_bytes = [0; 4];
+    input.read_exact(&mut raw_len_bytes[..1])?;
+    if raw_len_bytes[0] == END {
+        return Ok(false);
+    }
+    input.read_exact(&mut raw_len_bytes[1..])?;
+    let raw_len = u32::from_be_bytes(raw_len_bytes) as usize;
+    if raw_len == 0 || raw_len > max_chunk {
+        return Err(invalid("invalid raw chunk length"));
+    }
+
+    let fields = read_array::<FRAME_FIELDS_LEN>(input)?;
+    if fields[0] != STORED && fields[0] != MODELED {
+        return Err(invalid("unsupported chunk mode"));
+    }
+    let comp_len = u32::from_be_bytes(fields[1..5].try_into().unwrap());
+    if fields[0] == STORED && comp_len as usize != raw_len {
+        return Err(invalid("stored chunk lengths do not match"));
+    }
+    if fields[0] == MODELED && (comp_len == 0 || comp_len as usize >= raw_len) {
+        return Err(invalid("invalid modeled chunk length"));
+    }
+    job.mode = fields[0];
+    job.raw_crc = u32::from_be_bytes(fields[5..9].try_into().unwrap());
+
+    job.chunk.resize(raw_len, 0);
+    if job.mode == STORED {
+        input.read_exact(&mut job.chunk)?;
+    } else {
+        job.payload.resize(comp_len as usize, 0);
+        input.read_exact(&mut job.payload)?;
+    }
+    Ok(true)
+}
+
+/// One model pipeline per thread, created on first use and reused across
+/// chunks. A single thread runs jobs inline without a pool.
+struct Workers {
+    pool: Option<rayon::ThreadPool>,
+    width: usize,
+    pipelines: Vec<modeled::Pipeline>,
+}
+
+impl Workers {
+    fn new(threads: usize) -> io::Result<Self> {
+        if threads == 1 {
+            return Ok(Self {
+                pool: None,
+                width: 1,
+                pipelines: Vec::new(),
+            });
         }
-        total_len = add_length(total_len, raw_len)?;
-        sha.update(&chunk);
-        output.write_all(&chunk)?;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            width: pool.current_num_threads(),
+            pool: Some(pool),
+            pipelines: Vec::new(),
+        })
+    }
+
+    fn width(&self) -> usize {
+        self.width
+    }
+
+    fn run<J: Send>(
+        &mut self,
+        jobs: &mut [J],
+        work: impl Fn(&mut modeled::Pipeline, &mut J) + Sync,
+    ) {
+        while self.pipelines.len() < jobs.len() {
+            self.pipelines.push(modeled::Pipeline::new());
+        }
+        let pipelines = &mut self.pipelines[..jobs.len()];
+        match &self.pool {
+            None => {
+                for (pipeline, job) in pipelines.iter_mut().zip(jobs) {
+                    work(pipeline, job);
+                }
+            }
+            Some(pool) => pool.install(|| {
+                pipelines
+                    .par_iter_mut()
+                    .zip(jobs.par_iter_mut())
+                    .for_each(|(pipeline, job)| work(pipeline, job));
+            }),
+        }
     }
 }
 

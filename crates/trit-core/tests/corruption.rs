@@ -1,7 +1,9 @@
 use std::io::{self, Read};
 
 use crc32c::crc32c;
-use trit_core::{MAX_CHUNK_LOG2, compress, compress_with_chunk_log2, decompress};
+use trit_core::{
+    MAX_CHUNK_LOG2, compress, compress_with_chunk_log2, decompress, decompress_with_threads,
+};
 
 const HEADER_BODY_LEN: usize = 42;
 const HEADER_LEN: usize = 46;
@@ -119,4 +121,28 @@ fn rejects_an_invalid_encoder_chunk_size_without_writing() {
     let error = compress_with_chunk_log2(io::empty(), &mut bytes, u8::MAX).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     assert!(bytes.is_empty());
+}
+
+#[test]
+fn threaded_decoding_reports_the_same_error_after_the_same_output() {
+    let mut raw = b"modeled text, modeled text, modeled text. ".repeat(40);
+    raw.extend((0..=255u8).cycle().take(1500).map(|b| b.wrapping_mul(167)));
+    let mut bytes = Vec::new();
+    compress_with_chunk_log2(raw.as_slice(), &mut bytes, 9).unwrap();
+    let decode = |archive: &[u8], threads| {
+        let mut output = Vec::new();
+        let result = decompress_with_threads(archive, &mut output, threads);
+        (result.map_err(|e| (e.kind(), e.to_string())), output)
+    };
+    for index in (0..bytes.len()).step_by(7).chain([bytes.len() - 1]) {
+        let mut corrupt = bytes.clone();
+        corrupt[index] ^= 0x41;
+        let expected = decode(&corrupt, 1);
+        assert!(expected.0.is_err(), "byte {index}");
+        for threads in [2, 5] {
+            assert_eq!(decode(&corrupt, threads), expected, "byte {index}");
+        }
+        let truncated = &bytes[..index];
+        assert_eq!(decode(truncated, 3), decode(truncated, 1), "length {index}");
+    }
 }
