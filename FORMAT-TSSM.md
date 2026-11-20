@@ -80,6 +80,23 @@ The five `in_proj` sub-blocks are separate tensors, each with its own
 `silu` by `clamp(x >> 4, -2048, 2047) + 2048` for a Q8 input `x`. The
 softmax table `EXP` is fixed by the spec and not stored.
 
+## Integer forward pass
+
+Reset clears the recurrent state and pre-convolution history, then processes
+virtual byte zero. Each subsequent byte embeds to Q8, then each layer applies
+RMSNorm, five independently requantized ternary projections, depthwise conv4
+and SiLU. Per-head DT and DECAY update the Q16 state with i64 intermediates
+and saturation to +/-2^30. The C readout plus skip is SiLU-gated, projected
+and added to the residual with i16 saturation. Final RMSNorm and the ternary
+head produce Q8 logits. Integer softmax assigns each symbol one count plus
+`floor(EXP[min(max_logit-logit,4096)] * 65280 / sum_EXP)`; remaining counts go
+to the lowest-index maximum. The cached distribution totals 65536.
+
+`tools/tssm-train/int_ref.py` is the NumPy-only executable reference.
+`gen_fixture.py` reproduces the untrained tiny fixture and golden sequences.
+Golden SHA-256 streams include the initial prediction and each post-update
+prediction, serialized as 256 big-endian u16 frequencies per step.
+
 At the default config (D = 64, E = 128, L = 2) the file is 77,268 bytes:
 about 29 KB of packed ternary weights, the 16 KB embedding, 8 KB of SiLU
 and 16 KB of `dt`/`decay` tables per layer.
