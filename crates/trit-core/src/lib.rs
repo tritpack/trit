@@ -2,22 +2,31 @@
 
 mod modeled;
 
-use std::io::{self, Read, Write};
+use std::{
+    fs::File,
+    io::{self, Read, Seek, Write},
+};
 
 use crc32c::crc32c;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use trit_ssm::BASELINE_MODEL_ID;
+use trit_ssm::{BASELINE_MODEL_ID, Order1, TernarySsm};
+
+pub use trit_ssm::tssm::Tssm as SsmWeights;
 
 pub const DEFAULT_CHUNK_LOG2: u8 = 22;
 pub const MAX_CHUNK_LOG2: u8 = 22;
 
 const MAGIC: &[u8; 4] = b"TRIT";
 const VERSION: [u8; 2] = [1, 1];
+const SSM_MINOR: u8 = 2;
+const SSM_FLAG: u16 = 1;
+const SSM_MODEL_ID: u8 = 1;
 const HEADER_LEN: usize = 42;
 const FRAME_FIELDS_LEN: usize = 9;
 const STORED: u8 = 0;
 const MODELED: u8 = 1;
+const SSM_MODELED: u8 = 2;
 const END: u8 = 0xff;
 
 /// Writes a deterministic archive in independent chunks of up to 4 MiB.
@@ -40,23 +49,43 @@ pub fn compress_with_chunk_log2(
 /// byte-identical for every thread count. Each thread holds its own model
 /// state and up to two chunk buffers.
 pub fn compress_with_threads(
+    input: impl Read,
+    output: impl Write,
+    chunk_log2: u8,
+    threads: usize,
+) -> io::Result<()> {
+    compress_inner(input, output, chunk_log2, threads, None)
+}
+
+/// Tries the SSM predictor for every chunk, keeping stored bytes if smaller or
+/// equal in size. The archive references the external weights only if an SSM
+/// chunk is emitted.
+pub fn compress_with_weights(
+    input: impl Read,
+    output: impl Write,
+    chunk_log2: u8,
+    threads: usize,
+    weights: &SsmWeights,
+) -> io::Result<()> {
+    compress_inner(input, output, chunk_log2, threads, Some(weights))
+}
+
+fn compress_inner(
     mut input: impl Read,
     mut output: impl Write,
     chunk_log2: u8,
     threads: usize,
+    weights: Option<&SsmWeights>,
 ) -> io::Result<()> {
     let max_chunk = chunk_size(chunk_log2)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid chunk_log2"))?;
     let mut workers = Workers::new(threads)?;
 
-    let mut header = [0; HEADER_LEN];
-    header[..4].copy_from_slice(MAGIC);
-    header[4..6].copy_from_slice(&VERSION);
-    header[8] = chunk_log2;
-    header[9] = BASELINE_MODEL_ID.id;
-    header[10..].copy_from_slice(&BASELINE_MODEL_ID.weights_hash);
-    output.write_all(&header)?;
-    output.write_all(&crc32c(&header).to_be_bytes())?;
+    let mut header_written = weights.is_none();
+    if header_written {
+        write_header(&mut output, chunk_log2, None)?;
+    }
+    let mut pending = None;
 
     let mut jobs: Vec<EncodeJob> = Vec::new();
     let mut sha = Sha256::new();
@@ -80,9 +109,22 @@ pub fn compress_with_threads(
             break;
         }
 
-        workers.run(&mut jobs[..batch], |pipeline, job| {
-            job.modeled = pipeline.encode(&job.raw);
+        workers.run(&mut jobs[..batch], |lane, job| {
+            job.modeled = match weights {
+                Some(weights) => lane.ssm(weights).encode(&job.raw),
+                None => lane.baseline().encode(&job.raw),
+            };
         });
+
+        if !header_written
+            && jobs[..batch]
+                .iter()
+                .any(|job| job.modeled.len() < job.raw.len())
+        {
+            write_header(&mut output, chunk_log2, weights)?;
+            flush_pending(&mut output, pending.take())?;
+            header_written = true;
+        }
 
         for job in &jobs[..batch] {
             let payload = job.raw.as_slice();
@@ -91,7 +133,12 @@ pub fn compress_with_threads(
             sha.update(payload);
 
             let (mode, encoded) = if job.modeled.len() < len {
-                (MODELED, job.modeled.as_slice())
+                let mode = if weights.is_some() {
+                    SSM_MODELED
+                } else {
+                    MODELED
+                };
+                (mode, job.modeled.as_slice())
             } else {
                 (STORED, payload)
             };
@@ -102,19 +149,63 @@ pub fn compress_with_threads(
             frame[4] = mode;
             frame[5..9].copy_from_slice(&(encoded.len() as u32).to_be_bytes());
             frame[9..13].copy_from_slice(&crc32c(payload).to_be_bytes());
-            output.write_all(&frame)?;
-            output.write_all(encoded)?;
+            // A stored prefix may be arbitrarily long. Spool it until the
+            // header version is known instead of holding it all in memory.
+            let writer: &mut dyn Write = if header_written {
+                &mut output
+            } else {
+                if pending.is_none() {
+                    pending = Some(tempfile::tempfile()?);
+                }
+                pending.as_mut().unwrap()
+            };
+            writer.write_all(&frame)?;
+            writer.write_all(encoded)?;
         }
         if batch < workers.width() {
             break;
         }
     }
 
+    if !header_written {
+        write_header(&mut output, chunk_log2, None)?;
+        flush_pending(&mut output, pending)?;
+    }
     let mut trailer = [0; 41];
     trailer[0] = END;
     trailer[1..9].copy_from_slice(&total_len.to_be_bytes());
     trailer[9..].copy_from_slice(&sha.finalize());
     output.write_all(&trailer)
+}
+
+fn flush_pending(output: &mut impl Write, pending: Option<File>) -> io::Result<()> {
+    if let Some(mut pending) = pending {
+        pending.rewind()?;
+        io::copy(&mut pending, output)?;
+    }
+    Ok(())
+}
+
+fn write_header(
+    output: &mut impl Write,
+    chunk_log2: u8,
+    weights: Option<&SsmWeights>,
+) -> io::Result<()> {
+    let mut header = [0; HEADER_LEN];
+    header[..4].copy_from_slice(MAGIC);
+    header[4..6].copy_from_slice(&VERSION);
+    header[8] = chunk_log2;
+    if let Some(weights) = weights {
+        header[5] = SSM_MINOR;
+        header[6..8].copy_from_slice(&SSM_FLAG.to_be_bytes());
+        header[9] = SSM_MODEL_ID;
+        header[10..].copy_from_slice(&weights.weights_hash());
+    } else {
+        header[9] = BASELINE_MODEL_ID.id;
+        header[10..].copy_from_slice(&BASELINE_MODEL_ID.weights_hash);
+    }
+    output.write_all(&header)?;
+    output.write_all(&crc32c(&header).to_be_bytes())
 }
 
 /// Reads and verifies one archive, rejecting any trailing bytes.
@@ -130,11 +221,24 @@ pub fn decompress(input: impl Read, output: impl Write) -> io::Result<()> {
 /// `threads == 0` uses one thread per available core. Output, error order and
 /// the verified chunks written before an error match [decompress].
 pub fn decompress_with_threads(
+    input: impl Read,
+    output: impl Write,
+    threads: usize,
+) -> io::Result<()> {
+    decompress_with_weights(input, output, threads, None)
+}
+
+/// Like [decompress_with_threads], optionally providing external SSM weights.
+/// The weights must match the header hash to decode an SSM chunk.
+pub fn decompress_with_weights(
     mut input: impl Read,
     mut output: impl Write,
     threads: usize,
+    weights: Option<&SsmWeights>,
 ) -> io::Result<()> {
-    let max_chunk = read_header(&mut input)?;
+    let header = read_header(&mut input)?;
+    let matching_weights =
+        weights.filter(|weights| Some(weights.weights_hash()) == header.weights_hash);
     let mut workers = Workers::new(threads)?;
     let mut jobs: Vec<DecodeJob> = Vec::new();
     let mut sha = Sha256::new();
@@ -147,7 +251,12 @@ pub fn decompress_with_threads(
             if jobs.len() == batch {
                 jobs.push(DecodeJob::default());
             }
-            match read_frame(&mut input, max_chunk, &mut jobs[batch]) {
+            match read_frame(
+                &mut input,
+                &header,
+                matching_weights.is_some(),
+                &mut jobs[batch],
+            ) {
                 Ok(true) => batch += 1,
                 end_or_error => {
                     stop = end_or_error.map(|_| true);
@@ -156,11 +265,13 @@ pub fn decompress_with_threads(
             }
         }
 
-        workers.run(&mut jobs[..batch], |pipeline, job| {
-            job.result = if job.mode == MODELED {
-                pipeline.decode(&job.payload, &mut job.chunk)
-            } else {
-                Ok(())
+        workers.run(&mut jobs[..batch], |lane, job| {
+            job.result = match job.mode {
+                MODELED => lane.baseline().decode(&job.payload, &mut job.chunk),
+                SSM_MODELED => lane
+                    .ssm(matching_weights.unwrap())
+                    .decode(&job.payload, &mut job.chunk),
+                _ => Ok(()),
             };
         });
 
@@ -207,7 +318,12 @@ impl Default for DecodeJob {
 
 /// Reads one frame into `job`, decoding stored chunks in place. Returns
 /// `false` at the end marker.
-fn read_frame(input: &mut impl Read, max_chunk: usize, job: &mut DecodeJob) -> io::Result<bool> {
+fn read_frame(
+    input: &mut impl Read,
+    header: &Header,
+    has_weights: bool,
+    job: &mut DecodeJob,
+) -> io::Result<bool> {
     let mut raw_len_bytes = [0; 4];
     input.read_exact(&mut raw_len_bytes[..1])?;
     if raw_len_bytes[0] == END {
@@ -215,19 +331,30 @@ fn read_frame(input: &mut impl Read, max_chunk: usize, job: &mut DecodeJob) -> i
     }
     input.read_exact(&mut raw_len_bytes[1..])?;
     let raw_len = u32::from_be_bytes(raw_len_bytes) as usize;
-    if raw_len == 0 || raw_len > max_chunk {
+    if raw_len == 0 || raw_len > header.max_chunk {
         return Err(invalid("invalid raw chunk length"));
     }
 
     let fields = read_array::<FRAME_FIELDS_LEN>(input)?;
-    if fields[0] != STORED && fields[0] != MODELED {
-        return Err(invalid("unsupported chunk mode"));
+    match fields[0] {
+        STORED | MODELED => {}
+        SSM_MODELED => {
+            let hash = header.weights_hash.ok_or_else(|| {
+                invalid(
+                    "unsupported chunk mode: SSM requires a version 1.2 header with the SSM flag",
+                )
+            })?;
+            if !has_weights {
+                return Err(ssm_header_error("missing or mismatched SSM weights", &hash));
+            }
+        }
+        _ => return Err(invalid("unsupported chunk mode")),
     }
     let comp_len = u32::from_be_bytes(fields[1..5].try_into().unwrap());
     if fields[0] == STORED && comp_len as usize != raw_len {
         return Err(invalid("stored chunk lengths do not match"));
     }
-    if fields[0] == MODELED && (comp_len == 0 || comp_len as usize >= raw_len) {
+    if fields[0] != STORED && (comp_len == 0 || comp_len as usize >= raw_len) {
         return Err(invalid("invalid modeled chunk length"));
     }
     job.mode = fields[0];
@@ -248,7 +375,25 @@ fn read_frame(input: &mut impl Read, max_chunk: usize, job: &mut DecodeJob) -> i
 struct Workers {
     pool: Option<rayon::ThreadPool>,
     width: usize,
-    pipelines: Vec<modeled::Pipeline>,
+    lanes: Vec<Lane>,
+}
+
+#[derive(Default)]
+struct Lane {
+    baseline: Option<modeled::Pipeline<Order1>>,
+    ssm: Option<modeled::Pipeline<TernarySsm>>,
+}
+
+impl Lane {
+    fn baseline(&mut self) -> &mut modeled::Pipeline<Order1> {
+        self.baseline
+            .get_or_insert_with(|| modeled::Pipeline::new(Order1::new()))
+    }
+
+    fn ssm(&mut self, weights: &SsmWeights) -> &mut modeled::Pipeline<TernarySsm> {
+        self.ssm
+            .get_or_insert_with(|| modeled::Pipeline::new(TernarySsm::new(weights.clone())))
+    }
 }
 
 impl Workers {
@@ -257,7 +402,7 @@ impl Workers {
             return Ok(Self {
                 pool: None,
                 width: 1,
-                pipelines: Vec::new(),
+                lanes: Vec::new(),
             });
         }
         let pool = rayon::ThreadPoolBuilder::new()
@@ -267,7 +412,7 @@ impl Workers {
         Ok(Self {
             width: pool.current_num_threads(),
             pool: Some(pool),
-            pipelines: Vec::new(),
+            lanes: Vec::new(),
         })
     }
 
@@ -275,26 +420,22 @@ impl Workers {
         self.width
     }
 
-    fn run<J: Send>(
-        &mut self,
-        jobs: &mut [J],
-        work: impl Fn(&mut modeled::Pipeline, &mut J) + Sync,
-    ) {
-        while self.pipelines.len() < jobs.len() {
-            self.pipelines.push(modeled::Pipeline::new());
+    fn run<J: Send>(&mut self, jobs: &mut [J], work: impl Fn(&mut Lane, &mut J) + Sync) {
+        if self.lanes.len() < jobs.len() {
+            self.lanes.resize_with(jobs.len(), Lane::default);
         }
-        let pipelines = &mut self.pipelines[..jobs.len()];
+        let lanes = &mut self.lanes[..jobs.len()];
         match &self.pool {
             None => {
-                for (pipeline, job) in pipelines.iter_mut().zip(jobs) {
-                    work(pipeline, job);
+                for (lane, job) in lanes.iter_mut().zip(jobs) {
+                    work(lane, job);
                 }
             }
             Some(pool) => pool.install(|| {
-                pipelines
+                lanes
                     .par_iter_mut()
                     .zip(jobs.par_iter_mut())
-                    .for_each(|(pipeline, job)| work(pipeline, job));
+                    .for_each(|(lane, job)| work(lane, job));
             }),
         }
     }
@@ -313,7 +454,12 @@ fn fill_chunk(input: &mut impl Read, chunk: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
-fn read_header(input: &mut impl Read) -> io::Result<usize> {
+struct Header {
+    max_chunk: usize,
+    weights_hash: Option<[u8; 32]>,
+}
+
+fn read_header(input: &mut impl Read) -> io::Result<Header> {
     let header = read_array::<HEADER_LEN>(input)?;
     let header_crc = u32::from_be_bytes(read_array(input)?);
     if crc32c(&header) != header_crc {
@@ -322,16 +468,44 @@ fn read_header(input: &mut impl Read) -> io::Result<usize> {
     if &header[..4] != MAGIC {
         return Err(invalid("invalid .trit magic"));
     }
-    if header[4] != 1 || header[5] > VERSION[1] {
+    if header[4] != 1 || header[5] > SSM_MINOR {
         return Err(invalid("unsupported .trit version"));
     }
-    if header[6..8] != [0; 2] {
-        return Err(invalid("unsupported header flags"));
-    }
-    if header[9..] != [0; 33] {
-        return Err(invalid("unsupported model ID or weights hash"));
-    }
-    chunk_size(header[8]).ok_or_else(|| invalid("invalid chunk_log2"))
+    let flags = u16::from_be_bytes(header[6..8].try_into().unwrap());
+    let weights_hash = if header[5] == SSM_MINOR {
+        let hash = header[10..].try_into().unwrap();
+        if flags != SSM_FLAG {
+            return Err(ssm_header_error(
+                "unsupported header flags for .trit version 1.2",
+                &hash,
+            ));
+        }
+        if header[9] != SSM_MODEL_ID {
+            return Err(ssm_header_error("unsupported SSM model ID", &hash));
+        }
+        Some(hash)
+    } else {
+        if flags != 0 {
+            return Err(invalid("unsupported header flags"));
+        }
+        if header[9..] != [0; 33] {
+            return Err(invalid("unsupported model ID or weights hash"));
+        }
+        None
+    };
+    let max_chunk = chunk_size(header[8]).ok_or_else(|| invalid("invalid chunk_log2"))?;
+    Ok(Header {
+        max_chunk,
+        weights_hash,
+    })
+}
+
+fn ssm_header_error(message: &str, hash: &[u8; 32]) -> io::Error {
+    let hash: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{message}; expected weights SHA-256 {hash}"),
+    )
 }
 
 fn verify_trailer(input: &mut impl Read, total_len: u64, sha: Sha256) -> io::Result<()> {

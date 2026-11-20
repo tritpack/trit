@@ -800,6 +800,7 @@ dependencies = [
  "proptest",
  "rayon",
  "sha2",
+ "tempfile",
  "trit-lz",
  "trit-rans",
  "trit-ssm",

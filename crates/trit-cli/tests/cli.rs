@@ -66,6 +66,74 @@ fn threads_flag_writes_identical_archives() {
 }
 
 #[test]
+fn external_weights_round_trip_and_errors_leave_no_partial_file() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("source");
+    let archive = dir.path().join("archive.trit");
+    let output = dir.path().join("output");
+    let weights = dir.path().join("model.tssm");
+    let wrong = dir.path().join("wrong.tssm");
+    let raw = b"the same byte sequence over and over\n".repeat(32);
+    let valid = include_bytes!("../../trit-bench/data/cpu-smoke.tssm");
+    fs::write(&source, &raw).unwrap();
+    fs::write(&weights, valid).unwrap();
+    fs::write(
+        &wrong,
+        include_bytes!("../../trit-ssm/tests/data/tiny.tssm"),
+    )
+    .unwrap();
+
+    cargo_bin_cmd!("trit")
+        .args(["--threads", "2", "--weights"])
+        .arg(&weights)
+        .arg("-c")
+        .arg(&source)
+        .arg(&archive)
+        .assert()
+        .success();
+    let bytes = fs::read(&archive).unwrap();
+    assert_eq!(bytes[5], 2);
+    assert_eq!(bytes[50], 2);
+
+    for selected in [None, Some(&wrong)] {
+        let mut cmd = cargo_bin_cmd!("trit");
+        cmd.arg("-d").arg(&archive).arg(&output);
+        if let Some(selected) = selected {
+            cmd.arg("--weights").arg(selected);
+        }
+        let failure = cmd.assert().code(1);
+        assert!(
+            String::from_utf8_lossy(&failure.get_output().stderr).contains(
+                "expected weights SHA-256 a8ead8327808eb94e5ae9797379b1094c8f65f0710a8a3b91be6b3e46b498ed8"
+            )
+        );
+        assert!(!output.exists());
+    }
+
+    fs::write(&wrong, &valid[..valid.len() - 1]).unwrap();
+    let failure = cargo_bin_cmd!("trit")
+        .arg("-d")
+        .arg(&archive)
+        .arg(&output)
+        .arg("--weights")
+        .arg(&wrong)
+        .assert()
+        .code(1);
+    assert!(String::from_utf8_lossy(&failure.get_output().stderr).contains("invalid weights"));
+    assert!(!output.exists());
+
+    cargo_bin_cmd!("trit")
+        .args(["--threads", "3", "-d"])
+        .arg(&archive)
+        .arg(&output)
+        .arg("--weights")
+        .arg(&weights)
+        .assert()
+        .success();
+    assert_eq!(fs::read(output).unwrap(), raw);
+}
+
+#[test]
 fn corruption_discovered_in_the_trailer_leaves_no_partial_file() {
     let dir = tempdir().unwrap();
     let source = dir.path().join("source");

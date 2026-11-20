@@ -3,25 +3,25 @@ use std::io;
 use trit_lz::{HashMatchModel, MatchModel};
 use trit_rans::{BitDecoder, BitEncoder, RansDecoder, RansEncoder};
 use trit_ssm::{
-    BitCtx, BitModel, ByteToBit, DEFAULT_LEARNING_RATE, MIXER_CONTEXTS, Mixer, Order0, Order1,
-    Order2, mixer_context,
+    BitCtx, BitModel, BytePredictor, ByteToBit, DEFAULT_LEARNING_RATE, MIXER_CONTEXTS, Mixer,
+    Order0, Order2, mixer_context,
 };
 
-pub(crate) struct Pipeline {
+pub(crate) struct Pipeline<P> {
     order0: Order0,
     order2: Order2,
-    order1: ByteToBit<Order1>,
+    byte: ByteToBit<P>,
     matches: HashMatchModel,
     mixer: Mixer<4>,
     probabilities: Vec<u16>,
 }
 
-impl Pipeline {
-    pub(crate) fn new() -> Self {
+impl<P: BytePredictor> Pipeline<P> {
+    pub(crate) fn new(predictor: P) -> Self {
         Self {
             order0: Order0::new(),
             order2: Order2::new(Order2::DEFAULT_TABLE_BITS),
-            order1: ByteToBit::new(Order1::new()),
+            byte: ByteToBit::new(predictor),
             matches: HashMatchModel::new(),
             mixer: Mixer::new(MIXER_CONTEXTS, DEFAULT_LEARNING_RATE),
             probabilities: Vec::new(),
@@ -31,7 +31,7 @@ impl Pipeline {
     fn reset(&mut self) {
         self.order0.reset();
         self.order2.reset();
-        self.order1.reset();
+        self.byte.reset();
         self.matches.reset();
         self.mixer.reset();
     }
@@ -46,14 +46,14 @@ impl Pipeline {
         let p1 = self.mixer.mix_probs([
             self.order0.p1(ctx),
             self.order2.p1(ctx),
-            self.order1.p1(ctx),
+            self.byte.p1(ctx),
             self.matches.p1(ctx),
         ]);
         let bit = code(p1)?;
         self.mixer.update(bit);
         self.order0.update(bit);
         self.order2.update(bit);
-        self.order1.update(bit);
+        self.byte.update(bit);
         self.matches.update(bit);
         Ok(bit)
     }

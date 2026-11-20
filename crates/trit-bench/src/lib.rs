@@ -139,6 +139,7 @@ pub fn load_corpus(dir: &Path) -> io::Result<Vec<Sample>> {
 enum Codec {
     /// `trit` with this many threads; 1 is the sequential codec.
     Trit(usize),
+    TritSsm,
     Zstd(i32),
     Xz(u32),
     Zpaq(&'static str),
@@ -148,6 +149,7 @@ impl Codec {
         match self {
             Self::Trit(1) => "trit".into(),
             Self::Trit(threads) => format!("trit --threads {threads}"),
+            Self::TritSsm => "trit SSM (CPU smoke)".into(),
             Self::Zstd(3) => "zstd -3".into(),
             Self::Zstd(_) => "zstd -19".into(),
             Self::Xz(6) => "xz -6".into(),
@@ -155,7 +157,7 @@ impl Codec {
             Self::Zpaq(_) => "zpaq -m5".into(),
         }
     }
-    fn compress(self, input: &[u8]) -> io::Result<Vec<u8>> {
+    fn compress(self, input: &[u8], smoke: &trit_core::SsmWeights) -> io::Result<Vec<u8>> {
         match self {
             Self::Trit(threads) => {
                 let mut out = Vec::new();
@@ -164,6 +166,17 @@ impl Codec {
                     &mut out,
                     trit_core::DEFAULT_CHUNK_LOG2,
                     threads,
+                )?;
+                Ok(out)
+            }
+            Self::TritSsm => {
+                let mut out = Vec::new();
+                trit_core::compress_with_weights(
+                    input,
+                    &mut out,
+                    trit_core::DEFAULT_CHUNK_LOG2,
+                    1,
+                    smoke,
                 )?;
                 Ok(out)
             }
@@ -177,12 +190,13 @@ impl Codec {
         }
     }
     fn runs_on(self, sample: &Sample) -> bool {
-        !matches!(self, Self::Zpaq(_)) || sample.name != MULTI_CHUNK_NAME
+        !matches!(self, Self::Zpaq(_) | Self::TritSsm) || sample.name != MULTI_CHUNK_NAME
     }
-    fn decompress(self, input: &[u8]) -> io::Result<Vec<u8>> {
+    fn decompress(self, input: &[u8], smoke: &trit_core::SsmWeights) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
         match self {
             Self::Trit(threads) => trit_core::decompress_with_threads(input, &mut out, threads)?,
+            Self::TritSsm => trit_core::decompress_with_weights(input, &mut out, 1, Some(smoke))?,
             Self::Zstd(_) => return zstd::stream::decode_all(input),
             Self::Zpaq(_) => return trit_bench_zpaq::decompress(input),
             Self::Xz(_) => {
@@ -191,6 +205,10 @@ impl Codec {
         }
         Ok(out)
     }
+}
+
+fn smoke_weights() -> io::Result<trit_core::SsmWeights> {
+    trit_core::SsmWeights::parse(include_bytes!("../data/cpu-smoke.tssm")).map_err(io::Error::other)
 }
 
 pub struct Report {
@@ -269,26 +287,28 @@ pub fn benchmark(samples: &[Sample], runs: usize, threads: usize) -> io::Result<
     };
     let threaded = (threads > 1).then_some(Codec::Trit(threads));
     let codecs = [Codec::Trit(1)].into_iter().chain(threaded).chain([
+        Codec::TritSsm,
         Codec::Zstd(3),
         Codec::Zstd(19),
         Codec::Xz(6),
         Codec::Xz(9),
         Codec::Zpaq("5"),
     ]);
+    let smoke = smoke_weights()?;
     for codec in codecs {
         let (mut raw, mut packed, mut enc_total, mut dec_total) =
             (0, 0, Duration::ZERO, Duration::ZERO);
         for sample in samples.iter().filter(|s| codec.runs_on(s)) {
-            let warm = codec.compress(&sample.data)?;
-            verify(&sample.data, &codec.decompress(&warm)?)?;
+            let warm = codec.compress(&sample.data, &smoke)?;
+            verify(&sample.data, &codec.decompress(&warm, &smoke)?)?;
             let mut enc = Vec::with_capacity(runs);
             let mut dec = Vec::with_capacity(runs);
             for _ in 0..runs {
                 let start = Instant::now();
-                let compressed = codec.compress(std::hint::black_box(&sample.data))?;
+                let compressed = codec.compress(std::hint::black_box(&sample.data), &smoke)?;
                 enc.push(start.elapsed());
                 let start = Instant::now();
-                let restored = codec.decompress(std::hint::black_box(&compressed))?;
+                let restored = codec.decompress(std::hint::black_box(&compressed), &smoke)?;
                 dec.push(start.elapsed());
                 verify(&sample.data, &restored)?;
                 if compressed.len() != warm.len() {
@@ -323,13 +343,17 @@ mod tests {
     #[test]
     fn generated_round_trips_and_reports() {
         let report = benchmark(&fixtures(4096), 1, 1).unwrap();
-        assert_eq!(report.markdown.lines().count(), 44);
-        assert_eq!(report.csv.lines().count(), 43);
-        assert_eq!(report.markdown.matches("| TOTAL |").count(), 6);
-        assert_eq!(report.markdown.matches("| N/A |").count(), 6);
-        assert_eq!(report.markdown.matches("| zpaq -m5 |").count(), 7);
-        let report = benchmark(&fixtures(4096), 1, 3).unwrap();
+        assert_eq!(report.markdown.lines().count(), 51);
+        assert_eq!(report.csv.lines().count(), 50);
         assert_eq!(report.markdown.matches("| TOTAL |").count(), 7);
+        assert_eq!(report.markdown.matches("| N/A |").count(), 7);
+        assert_eq!(report.markdown.matches("| zpaq -m5 |").count(), 7);
+        assert_eq!(
+            report.markdown.matches("| trit SSM (CPU smoke) |").count(),
+            7
+        );
+        let report = benchmark(&fixtures(4096), 1, 3).unwrap();
+        assert_eq!(report.markdown.matches("| TOTAL |").count(), 8);
         assert_eq!(report.markdown.matches("| trit --threads 3 |").count(), 7);
         assert!(report.csv.contains("ratio_compressed_over_original"));
     }
@@ -352,21 +376,28 @@ mod tests {
         let report = benchmark(&samples, 1, 1).unwrap();
         assert_eq!(report.markdown.matches(MULTI_CHUNK_NAME).count(), 5);
         assert!(report.markdown.contains("| TOTAL | zpaq -m5 | 0 | 0 |"));
+        assert!(
+            report
+                .markdown
+                .contains("| TOTAL | trit SSM (CPU smoke) | 0 | 0 |")
+        );
     }
 
     #[test]
     fn empty_and_errors() {
-        assert_eq!(benchmark(&[], 1, 1).unwrap().markdown.lines().count(), 8);
+        assert_eq!(benchmark(&[], 1, 1).unwrap().markdown.lines().count(), 9);
         assert!(benchmark(&[], 0, 1).is_err());
         assert!(verify(b"a", b"b").is_err());
+        let smoke = smoke_weights().unwrap();
         for codec in [
             Codec::Trit(1),
             Codec::Trit(2),
+            Codec::TritSsm,
             Codec::Zstd(3),
             Codec::Xz(6),
             Codec::Zpaq("5"),
         ] {
-            assert!(codec.decompress(b"invalid").is_err());
+            assert!(codec.decompress(b"invalid", &smoke).is_err());
         }
     }
 }

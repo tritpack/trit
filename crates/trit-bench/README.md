@@ -21,6 +21,24 @@ zstd and xz use their default single-threaded encoders, at levels 3/19 and 6/9.
 domain, vendored in `crates/trit-bench-zpaq`) at its strongest built-in method,
 single-threaded, one 16 MiB block per file, with its default per-segment SHA-1.
 It skips `generated/multi-chunk-32m`, which only measures trit thread scaling.
+`trit SSM (CPU smoke)` runs single-threaded with the committed
+[`cpu-smoke.tssm`](data/cpu-smoke.tssm) and also skips that scaling sample.
+Compare the per-file rows with baseline trit; their totals cover different
+sample sets. This tests the training-to-codec pipeline, not production SSM
+compression quality.
+
+The smoke model was trained with the [standalone toolkit](../../tools/tssm-train)
+and PyTorch 2.5.1 CPU, on `FORMAT.md` from commit `069c7cc` (not Canterbury):
+
+```sh
+git show 069c7cc:FORMAT.md > smoke-corpus.txt
+python tools/tssm-train/train.py smoke-corpus.txt --device cpu --d-model 32 \
+  --expand 1 --layers 1 --seq-len 128 --batch-size 1 --steps 200 --threads 1 \
+  --seed 42 --deterministic --checkpoint smoke.pt
+python tools/tssm-train/export.py smoke.pt cpu-smoke.tssm
+```
+
+Whole-file SHA-256: `a8ead8327808eb94e5ae9797379b1094c8f65f0710a8a3b91be6b3e46b498ed8`.
 
 Each file/codec gets one warm-up compress/decompress pair and then N timed pairs.
 Every pair is verified byte-exact outside the timers. Allocations and codec setup

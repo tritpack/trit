@@ -7,6 +7,7 @@ use std::{
 
 use clap::Parser;
 use tempfile::NamedTempFile;
+use trit_core::SsmWeights;
 
 #[derive(Parser)]
 #[command(version, about = "Write or read a .trit archive")]
@@ -24,6 +25,10 @@ struct Args {
     /// for every value.
     #[arg(long, value_name = "N", default_value_t = 1)]
     threads: usize,
+
+    /// Try SSM mode when compressing, or provide the archive's model when decoding.
+    #[arg(long, value_name = "FILE.TSSM")]
+    weights: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -31,13 +36,14 @@ fn main() -> ExitCode {
         compress,
         decompress,
         threads,
+        weights,
     } = Args::parse();
     let encode = compress.is_some();
     let paths = compress.or(decompress).expect("clap requires a mode");
     let source = &paths[0];
     let destination = &paths[1];
 
-    match run(encode, threads, source, destination) {
+    match run(encode, threads, source, destination, weights.as_deref()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!(
@@ -50,8 +56,25 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(encode: bool, threads: usize, source: &Path, destination: &Path) -> io::Result<()> {
+fn run(
+    encode: bool,
+    threads: usize,
+    source: &Path,
+    destination: &Path,
+    weights: Option<&Path>,
+) -> io::Result<()> {
     let input = BufReader::new(File::open(source)?);
+    let weights = weights
+        .map(|path| {
+            let bytes = std::fs::read(path)?;
+            SsmWeights::parse(&bytes).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid weights {}: {error}", path.display()),
+                )
+            })
+        })
+        .transpose()?;
     let directory = destination
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -59,15 +82,23 @@ fn run(encode: bool, threads: usize, source: &Path, destination: &Path) -> io::R
     let mut temp = NamedTempFile::new_in(directory)?;
     {
         let mut output = BufWriter::new(temp.as_file_mut());
-        if encode {
-            trit_core::compress_with_threads(
+        match (encode, &weights) {
+            (true, Some(weights)) => trit_core::compress_with_weights(
                 input,
                 &mut output,
                 trit_core::DEFAULT_CHUNK_LOG2,
                 threads,
-            )?;
-        } else {
-            trit_core::decompress_with_threads(input, &mut output, threads)?;
+                weights,
+            )?,
+            (true, None) => trit_core::compress_with_threads(
+                input,
+                &mut output,
+                trit_core::DEFAULT_CHUNK_LOG2,
+                threads,
+            )?,
+            (false, _) => {
+                trit_core::decompress_with_weights(input, &mut output, threads, weights.as_ref())?;
+            }
         }
         output.flush()?;
     }
