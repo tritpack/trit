@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Read};
 
 use crc32c::crc32c;
 use trit_core::{MAX_CHUNK_LOG2, compress, compress_with_chunk_log2, decompress};
@@ -81,6 +81,21 @@ fn rejects_every_truncation_and_any_trailing_bytes() {
 
     bytes.push(0);
     assert_invalid(&bytes, "trailing bytes");
+}
+
+#[test]
+fn propagates_an_input_error_when_checking_the_end_of_stream() {
+    struct BrokenInput;
+    impl Read for BrokenInput {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::UnexpectedEof.into())
+        }
+    }
+
+    let archive = archive();
+    let input = archive.as_slice().chain(BrokenInput);
+    let error = decompress(input, io::sink()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
 }
 
 #[test]

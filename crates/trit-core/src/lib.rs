@@ -151,11 +151,10 @@ fn verify_trailer(input: &mut impl Read, total_len: u64, sha: Sha256) -> io::Res
     if sha.finalize()[..] != expected_hash {
         return Err(invalid("trailer SHA-256 mismatch"));
     }
-    match read_array::<1>(input) {
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
-        Err(e) => Err(e),
-        Ok(_) => Err(invalid("trailing bytes after .trit trailer")),
+    if fill_chunk(input, &mut [0])? != 0 {
+        return Err(invalid("trailing bytes after .trit trailer"));
     }
+    Ok(())
 }
 
 fn read_array<const N: usize>(input: &mut impl Read) -> io::Result<[u8; N]> {
