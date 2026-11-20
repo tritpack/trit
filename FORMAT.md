@@ -1,7 +1,9 @@
 # .trit format, version 1.1
 
-All framing integers are unsigned and big-endian. Writers emit 1.1; readers
-also accept 1.0 stored archives.
+All framing integers are unsigned and big-endian, with no alignment or padding.
+Writers emit 1.1. Readers accept major 1, minor 0 or 1 and apply the same mode
+rules to both, including modeled mode under a 1.0 header. Historical 1.0 writers
+emitted only stored chunks.
 
 ## Header (46 bytes)
 
@@ -26,6 +28,7 @@ also accept 1.0 stored archives.
 | Payload | Payload length | Unmodified bytes for stored; rANS stream for modeled |
 
 The encoder fills each chunk to its maximum size except for the last.
+Readers also accept shorter intermediate chunks and mixtures of both modes.
 Decoders reject unsupported header fields and chunk modes, zero or oversized
 lengths, unequal stored lengths, and checksum mismatches.
 
@@ -55,3 +58,145 @@ length, so it unambiguously starts the trailer. Decoders require the trailer,
 verify both its length and digest, and reject any bytes after it. An empty
 stream contains only the header and trailer (87 bytes). These checks detect
 corruption, not adversarial modification.
+
+## Exact baseline prediction (model 0)
+
+These are fixed decoder parameters, not tuning suggestions. There are **no LZ
+tokens**, literal/length/distance alphabet, copy instructions, or pretrained
+weights. Every raw byte is eight binary decisions. The LZ77 match model only
+supplies probabilities reconstructed from already decoded bytes.
+
+`clamp12(x)` clamps to 1..4095. Nonnegative division rounds down unless `ceil`
+is specified. Signed right shifts are arithmetic. Use wide signed mixer
+intermediates. Explicit wrapping operations are modulo the stated word size.
+For bit position k (0..7), prefix contains the known k bits in its low bits;
+the byte-tree node is `n=(1<<k)|prefix`. History is initially empty and absent
+previous bytes are zero. Each modeled chunk resets all state described here.
+
+### Binary counters and first two inputs
+
+Each binary counter starts `(p,count)=(32768,0)` and predicts `clamp12(p>>4)`.
+To update with b, compute `r=floor(131072/(2*count+3))`. For b=1 set
+`p += ((65535-p)*r)>>16`; otherwise `p -= (p*r)>>16`.
+Then increment count if below the model's limit. Update the counter used for
+prediction before advancing history.
+
+* Order0 has 256 counters indexed by n and count limit 60.
+* Order2 has 2^22 counters and count limit 30. Let h be the previous two bytes
+  interpreted big-endian, initially zero. The index is
+  `((((h*0x9E3779B1) mod 2^32)>>18)<<8)|n`.
+  Recompute the base after every completed byte. Hash collisions share state.
+
+### Order1 byte predictor and adapter (third input)
+
+There are 256 rows selected by previous byte (initially zero). Each row has
+256 counts initially 1 and total initially 256. Before the first bit compute
+`f[s]=1+floor(count[s]*65280/total)` for each symbol. Add `65536-sum(f)` to
+the largest-count symbol, ties broken by lowest symbol. Cache this distribution
+for all eight bits: the byte predictor runs **once per byte**, not per bit.
+
+Set `width=256>>k`, `lo=prefix*width`, `mid=lo+width/2`, `hi=lo+width`.
+Let N=sum(f[lo..hi]) and O=sum(f[mid..hi]), using half-open intervals. Predict
+`clamp12(floor((O*4096+floor(N/2))/N))`.
+After the eighth bit, add 24 to that symbol's count and row total. If total
+exceeds 65536, replace every count in that row by ceil(count/2) and recompute
+total. Then select the completed byte's row for the next prediction.
+
+### Hash match (fourth input)
+
+Retain all decoded bytes in the chunk and a zero-filled table of 2^22 end
+offsets (zero means empty). Track a 40-bit suffix, initially zero, shifted
+left eight and masked after appending each completed byte. After at least
+five bytes, multiply the suffix by 0x9E3779B97F4A7C15 wrapping at 64 bits,
+rotate left 22 bits, and mask the low 22 bits to select a slot. Read its old
+offset prev and store the current end offset. If a match is active, increment
+its next offset and length. Otherwise, if prev is nonzero and the five bytes
+ending at prev equal the five bytes ending at the current end, start a match
+with next=prev and length=5. Overlapping matches are allowed.
+
+An active match predicts bit k of history[next]. Its confidence bucket is
+floor(log2(length)); all 32 confidences start at 3840. Predict confidence for
+a one bit, or 4096-confidence for a zero bit. Without a match predict 2048.
+After each observed bit, if active and correct, increase that bucket by
+ceil((4096-confidence)/32), capped at 4095. If incorrect, reduce it by
+ceil(confidence/32), floored at 2048, and drop the match immediately, even
+mid-byte. Then accumulate the observed bit; at the byte boundary append it
+to history and perform the table operation above.
+
+### Fixed-point mixer
+
+Transform the four inputs with stretch. There are 32 independent sets of four
+16.16 weights, each initially 16384. Before each prediction select set
+`4*k+bucket`: bucket is 0 for match length 0, 1 for 1..15, 2 for 16..31,
+or 3 for >=32. There is no bias. For transformed inputs x[i], selected weights
+w[i], compute
+`q=squash(clamp((sum(x[i]*w[i])+32768)>>16,-2047,2047))`.
+After coding b, compute `err=b*4096-q`, then independently update
+`w[i]=clamp(w[i]+((x[i]*err*6+8192)>>14),-1048576,1048576)`.
+Update the mixer first, then Order0, Order2, Order1 adapter, and match model.
+
+Squash is integer interpolation, **not** a floating-point logistic function.
+Its 33 knots spaced 128 units apart from -2048 through 2048 are:
+
+```text
+1, 2, 3, 6, 10, 16, 27, 45, 73, 120, 194, 310, 488, 747, 1101,
+1546, 2048, 2550, 2995, 3349, 3608, 3786, 3902, 3976, 4023, 4051,
+4069, 4080, 4086, 4090, 4093, 4094, 4095
+```
+
+Clamp d to -2047..2047, set `i=(d>>7)+16`, `w=d&127`, then
+`squash(d)=clamp12((knots[i]*(128-w)+knots[i+1]*w+64)>>7)`.
+Stretch(p) is the smallest d in -2047..2047 whose squash reaches p;
+p=0 maps to -2047 and values above 4095 are treated as 4095.
+
+## Exact rANS stream
+
+Use one unsigned 32-bit state, total M=4096 and lower bound L=2^23.
+There is no internal symbol count: the frame supplies exactly 8*raw_length
+decisions. Clamp q to 1..4095. For b=0 set (start,freq)=(0,4096-q);
+for b=1 set (start,freq)=(4096-q,q).
+
+Encoding obtains all probabilities by running models forward, then codes bits
+in reverse order, state initially L. Before each bit, while
+`state>=((L>>12)<<8)*freq`, append the low byte to a temporary list and shift
+state right eight. Then set
+`state=(floor(state/freq)<<12)+state%freq+start`.
+The payload is final state as four **little-endian** bytes followed by the
+temporary list in reverse order. There is no padding or extra flush marker.
+
+Decoding requires at least four bytes and an initial state in [2^23,2^31).
+For each bit, predict q from decoded history, set `slot=state&4095`, and
+choose b=1 iff slot>=4096-q. Set `state=freq*(state>>12)+slot-start`.
+While state<L consume the next payload byte and set `state=(state<<8)|byte`;
+exhaustion is an error. Update the models with the decoded bit. After exactly
+8*raw_length bits, require state=L and no remaining payload bytes.
+
+## Checksums, errors, and implementation correspondence
+
+CRC32C uses reflected Castagnoli polynomial 0x82F63B78, initial register
+0xFFFFFFFF and final XOR 0xFFFFFFFF (ASCII `123456789` gives 0xE3069283).
+CRC fields are big-endian, unlike the rANS state. SHA-256 is the standard
+32-byte digest in digest order, without reversal. Header CRC covers offsets
+0..41 inclusive. Chunk CRC covers raw chunk bytes only. Trailer SHA covers
+concatenated raw bytes only, with no framing or compressed bytes.
+
+Reject bad magic, versions outside major 1/minor 0..1, nonzero flags/model/hash,
+chunk_log2>22, unknown mode, raw length zero or above the header maximum,
+stored length inequality, modeled length zero or >=raw length, invalid rANS
+initialization/renormalization/termination, CRC mismatch, total raw length
+overflow beyond u64, trailer length/hash mismatch, and trailing bytes.
+Modeled payloads of 1..3 bytes pass the length rule but fail initialization.
+Short headers, frame fields, payloads, trailers, or missing trailers fail as
+truncated input. There is no archive concatenation, index, or other metadata.
+
+The Rust API returns `InvalidData` for structural/checksum/entropy errors,
+`UnexpectedEof` for short reads, and propagates underlying I/O errors. Earlier
+verified chunks may already have been written before a later failure; use a
+temporary output for atomic publication (as the CLI does). The format imposes
+no global output-size or decoding-work limit.
+
+Implementation reference: framing and validation in `crates/trit-core/src/lib.rs`;
+prediction scheduling/reset in `crates/trit-core/src/modeled.rs`; counters,
+predictor, adapter, mixer, and transforms in
+`crates/trit-ssm/src/{counter,models,adapter,mixer,fixed}.rs`; match history in
+`crates/trit-lz/src/lib.rs`; entropy coding in `crates/trit-rans/src/lib.rs`.
