@@ -276,6 +276,7 @@ impl Tssm {
     /// Validates `weights` by encoding and parsing them.
     pub fn new(weights: Weights) -> Result<Self, TssmError> {
         weights.config.validate()?;
+        check_shapes(&weights)?;
         Self::parse(&encode(&weights))
     }
 
@@ -334,6 +335,31 @@ fn tensors(w: &Weights) -> Vec<Tensor<'_>> {
     out.push(Tensor::I16(&w.final_norm));
     out.push(Tensor::Tern(&w.head));
     out
+}
+
+/// Checks that every tensor has its layout's shape and count, since
+/// [`encode`] writes the layout's dims rather than the tensors' own.
+fn check_shapes(w: &Weights) -> Result<(), TssmError> {
+    let layout = w.config.layout();
+    let data = tensors(w);
+    if data.len() != layout.len() {
+        return Err(TssmError::TensorCount {
+            expected: layout.len(),
+            found: data.len(),
+        });
+    }
+    for ((tid, _, dims), tensor) in layout.iter().zip(&data) {
+        let ok = match tensor {
+            Tensor::Tern(t) => [t.rows(), t.cols()] == dims[..],
+            Tensor::I8(v) => v.len() == dims.iter().product(),
+            Tensor::I16(v) => v.len() == dims.iter().product(),
+            Tensor::U16(v) => v.len() == dims.iter().product(),
+        };
+        if !ok {
+            return Err(TssmError::BadShape { id: *tid });
+        }
+    }
+    Ok(())
 }
 
 /// Encodes with the layout's ids and dims; [`parse`] rejects any data that
@@ -694,6 +720,37 @@ mod tests {
             assert_eq!(tensor_offsets(&bytes).len(), config.tensor_count());
             assert_eq!(Tssm::new(weights).unwrap(), tssm);
         }
+    }
+
+    #[test]
+    fn new_rejects_wrong_shapes() {
+        let config = Config::DEFAULT;
+        let mut w = random_weights(config, 3);
+        // Same packed length as the expected 128 x 64, different rows.
+        w.layers[0].in_z = TernaryMatrix::from_weights(64, 128, &[0; 64 * 128], 1, 0).unwrap();
+        assert_eq!(
+            Tssm::new(w).unwrap_err(),
+            TssmError::BadShape {
+                id: id::layer(0, id::IN_Z)
+            }
+        );
+        let mut w = random_weights(config, 3);
+        w.layers[1].d_skip.push(0);
+        assert_eq!(
+            Tssm::new(w).unwrap_err(),
+            TssmError::BadShape {
+                id: id::layer(1, id::D_SKIP)
+            }
+        );
+        let mut w = random_weights(config, 3);
+        w.layers.pop();
+        assert_eq!(
+            Tssm::new(w).unwrap_err(),
+            TssmError::TensorCount {
+                expected: 28,
+                found: 16
+            }
+        );
     }
 
     #[test]
