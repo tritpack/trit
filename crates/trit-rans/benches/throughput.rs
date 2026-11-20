@@ -16,7 +16,7 @@ fn main() {
     let encode = || {
         let mut encoder = RansEncoder::new();
         for &(p, bit) in input.iter().rev() {
-            encoder.encode_bit(p, bit).unwrap();
+            encoder.encode_bit(p, bit);
         }
         encoder.finish()
     };

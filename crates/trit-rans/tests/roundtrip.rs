@@ -4,7 +4,7 @@ use trit_rans::{Error, RansDecoder, RansEncoder};
 fn check(stream: &[(u16, bool)]) {
     let mut encoder = RansEncoder::new();
     for &(p, bit) in stream.iter().rev() {
-        encoder.encode_bit(p, bit).unwrap();
+        encoder.encode_bit(p, bit);
     }
     let bytes = encoder.finish();
     let probs: Vec<_> = stream.iter().map(|x| x.0).collect();
@@ -76,7 +76,7 @@ fn malformed_input() {
     }
     let mut encoder = RansEncoder::new();
     for _ in 0..100 {
-        encoder.encode_bit(1, true).unwrap();
+        encoder.encode_bit(1, true);
     }
     let bytes = encoder.finish();
     for end in 4..bytes.len() {

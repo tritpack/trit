@@ -91,14 +91,13 @@ impl RansEncoder {
     }
 
     /// Push a bit, last bit first. `p1` is clamped to `1..=4095`.
-    pub fn encode_bit(&mut self, p1: u16, bit: bool) -> Result<(), std::convert::Infallible> {
+    pub fn encode_bit(&mut self, p1: u16, bit: bool) {
         let (start, freq) = range(p1, bit);
         self.state = encode_put(
             encode_renorm(self.state, freq, &mut self.bytes),
             start,
             freq,
         );
-        Ok(())
     }
 
     /// Flush the little-endian state and return the forward-reading stream.
@@ -113,7 +112,8 @@ impl RansEncoder {
 impl BitEncoder for RansEncoder {
     type Error = std::convert::Infallible;
     fn encode_bit(&mut self, p1: u16, bit: bool) -> Result<(), Self::Error> {
-        Self::encode_bit(self, p1, bit)
+        Self::encode_bit(self, p1, bit);
+        Ok(())
     }
 }
 
@@ -196,7 +196,7 @@ mod tests {
         for p1 in [1, 2048, 4095] {
             for bit in [false, true] {
                 let mut encoder = RansEncoder::new();
-                encoder.encode_bit(p1, bit).unwrap();
+                encoder.encode_bit(p1, bit);
                 let bytes = encoder.finish();
                 let mut decoder = RansDecoder::new(&bytes).unwrap();
                 assert_eq!(decoder.decode_bit(p1), Ok(bit));
