@@ -7,3 +7,8 @@ repository.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+trit-core.workspace = true
+zstd = "0.13"
+xz2 = "0.1"

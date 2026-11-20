@@ -25,6 +25,26 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
 
+  bench:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/trit-bench/canterbury
+          key: canterbury-${{ runner.os }}-${{ hashFiles('scripts/fetch-corpus.sh') }}
+      - run: scripts/fetch-corpus.sh
+      - run: cargo run --locked --release -p trit-bench -- --corpus-dir ~/.cache/trit-bench/canterbury --md bench.md --csv bench.csv
+      - run: cat bench.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: benchmark
+          path: |
+            bench.md
+            bench.csv
+
   round-trip:
     name: round-trip
     if: ${{ always() }}
