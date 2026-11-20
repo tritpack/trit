@@ -66,6 +66,16 @@ def test_quant_ste():
     assert torch.count_nonzero(ternary(torch.zeros(4))[0]) == 0
 
 
+def test_bf16_quantization():
+    x = torch.tensor([.50390625, 128.], dtype=torch.bfloat16, requires_grad=True)
+    with torch.autocast('cpu', dtype=torch.bfloat16):
+        result = quant(x)
+    assert result.dtype == torch.float32
+    assert result.tolist() == [.50390625, 32767/256]
+    result.sum().backward()
+    assert x.grad.tolist() == [1., 0.]
+
+
 @pytest.mark.parametrize('length', [1, 17, 1024])
 def test_scan(length):
     torch.manual_seed(7)

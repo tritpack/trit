@@ -22,6 +22,7 @@ class Config:
 
 
 def quant(x, bits=16, frac=8, unsigned=False):
+    x = x.float()
     lo, hi = (0, 2**bits - 1) if unsigned else (-2**(bits-1), 2**(bits-1)-1)
     bounded = x.clamp(lo / 2**frac, hi / 2**frac)
     rounded = torch.floor(bounded * 2**frac + .5) / 2**frac
