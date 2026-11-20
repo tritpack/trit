@@ -173,6 +173,9 @@ def test_eval_and_resume(tmp_path):
     command[command.index('--steps')+1] = '2'
     subprocess.run(command + ['--resume', str(checkpoint)], capture_output=True, check=True)
     _, ckpt = load_checkpoint(checkpoint)
+    safe_ckpt = torch.load(checkpoint, weights_only=True)
+    assert isinstance(safe_ckpt['config'], dict)
+    assert safe_ckpt['rng'].dtype == torch.uint8
     assert ckpt['step'] == 2
     spec = importlib.util.spec_from_file_location('tssm_eval', ROOT/'tools/tssm-train/eval.py')
     evaluation = importlib.util.module_from_spec(spec)

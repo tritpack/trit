@@ -153,7 +153,7 @@ class Model(nn.Module):
 
 
 def load_checkpoint(path, device="cpu"):
-    ckpt = torch.load(path, map_location=device, weights_only=False)
+    ckpt = torch.load(path, map_location=device, weights_only=True)
     model = Model(Config(**ckpt["config"])).to(device)
     model.load_state_dict(ckpt["model"])
     return model, ckpt
