@@ -1,0 +1,12 @@
+[package]
+name = "trit-rans-oracle"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "CC0-1.0"
+
+[features]
+compile-oracle = []
+
+[build-dependencies]
+cc = "1"

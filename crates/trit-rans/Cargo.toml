@@ -5,5 +5,13 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dev-dependencies]
+trit-rans-oracle = { path = "tests/oracle", features = ["compile-oracle"] }
+proptest = "1"
+
+[[bench]]
+name = "throughput"
+harness = false
+
 [lints]
 workspace = true
