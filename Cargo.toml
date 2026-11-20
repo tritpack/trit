@@ -1,0 +1,27 @@
+[workspace]
+members = [
+    "crates/trit-bench",
+    "crates/trit-cli",
+    "crates/trit-core",
+    "crates/trit-lz",
+    "crates/trit-rans",
+    "crates/trit-ssm",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tritpack/trit"
+
+[workspace.dependencies]
+trit-core = { path = "crates/trit-core" }
+trit-ssm = { path = "crates/trit-ssm" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = true
+codegen-units = 1
