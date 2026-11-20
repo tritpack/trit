@@ -1,0 +1,75 @@
+# TSSM training (standalone Python)
+
+Python 3.10+; this directory is not part of the Rust build. From the repo root:
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+# CPU development only (omit this line for a CUDA-enabled torch installation):
+pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+pip install -r tools/tssm-train/requirements.txt
+pytest -q tools/tssm-train/tests
+```
+
+## GPU training
+
+```sh
+python tools/tssm-train/train.py 'corpus/**/*.txt' --device cuda \
+  --seq-len 1024 --batch-size 8 --steps 10000 --bf16 --checkpoint byte.pt
+python tools/tssm-train/train.py 'corpus/**/*.txt' --device cuda \
+  --resume byte.pt --checkpoint byte.pt --steps 20000 --bf16
+```
+
+Globs are expanded recursively, sorted and deduplicated. Bytes are concatenated
+without a text decoder. The last 10% is held out (`--heldout`); each split must
+have at least one sequence. Each sampled training sequence starts with virtual
+byte zero and zero state. Loss predicts the first byte from that virtual zero.
+`--steps` is the total step count, including resumed steps. Checkpoints include
+AdamW and torch CPU/CUDA RNG state. Resume with identical corpus/arguments for
+reproducibility; `--seed 42 --deterministic` enables deterministic kernels
+(for CUDA also set `CUBLAS_WORKSPACE_CONFIG=:4096:8` before launching).
+bf16 autocast is training-only; evaluation and export are float32/float64.
+The default config is D=64, N=16, expand=2, layers=2, head dim=32, conv=4.
+For CPU smoke runs use `--d-model 32 --expand 1 --layers 1 --batch-size 1`.
+Each eval logs loss and a zero ratio for **every** ternary tensor; absmean scales
+are detached, not trainable parameters.
+
+## Export and evaluate
+
+```sh
+python tools/tssm-train/export.py byte.pt byte.tssm
+python tools/tssm-train/eval.py byte.pt 'heldout/*.txt' --device cuda
+python tools/tssm-train/eval.py byte.tssm 'heldout/*.txt'
+cargo run -p trit-ssm --example tssm_check -- byte.tssm
+```
+
+Export prints SHA-256 of the **whole** file (the `.trit` weights hash); its
+internal trailer hashes only the preceding bytes. Default config is exactly
+77,268 bytes. Export uses float64 LUT generation and maximal-precision u16
+requant scales. Every integer conversion uses round-half-up except the specified
+BitNet ternary rounding (torch round, ties-to-even). SiLU indices use floor;
+dt indices use round-half-up. Tables fold the unrounded softplus into decay,
+then quantize DT and DECAY independently, matching the format specification.
+
+Checkpoint evaluation is labelled **float-QAT**, not exact integer bpb. It
+streams 1024-byte blocks carrying conv/recurrent state and resets at each file.
+`.tssm` evaluation requires PR B's NumPy-only `int_ref.py` alongside these scripts;
+without it a clear error is raised. It consumes `predict()` before `update(byte)`
+and calls `reset()` at each file, including the virtual zero forward.
+
+### QAT versus exact arithmetic
+
+The float model matches the architecture, parameter grids, LUT input sampling,
+activation Q8 saturation points, and Q16 state saturation. RMSNorm uses the
+integer denominator/inverse in its forward pass with a smooth RMS derivative.
+The affine recurrence uses a parallel logarithmic-depth scan for 1024-token
+training, with a sequential saturating fallback for overflowing states.
+It deliberately does **not** round decay-times-state to Q16 at every step:
+those intermediate roundings are non-associative and prevent an affine parallel
+scan. Consequently QAT is a training surrogate, not the integer reference;
+use exact-integer evaluation before judging compression quality. Requant-pair
+approximation can also introduce small differences from the absmean scale.
+
+`trit --weights byte.tssm` integration arrives in **PR D**, not this toolkit.
+No real trained weights are included. CPU tests verify the exporter against an
+independent Python parser and the existing Rust loader; no GPU is needed.
