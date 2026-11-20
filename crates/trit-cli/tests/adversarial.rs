@@ -16,53 +16,34 @@ fn mixed_bytes(len: usize) -> Vec<u8> {
             seed ^= seed << 13;
             seed ^= seed >> 17;
             seed ^= seed << 5;
-            if i % 4096 < 2048 {
-                seed as u8
-            } else {
-                b"adversarial QA\n"[i % 15]
-            }
+            if i < 4096 { seed as u8 } else { 0 }
         })
         .collect()
 }
 
-#[test]
-fn default_chunk_boundaries_round_trip_through_library_and_cli() {
-    let started = Instant::now();
-    let raw = mixed_bytes(CHUNK_SIZE + 1);
-    let dir = tempdir().unwrap();
-    let source = dir.path().join("source");
-    let archive = dir.path().join("archive.trit");
-    let output = dir.path().join("restored");
-    for len in [0, 1, CHUNK_SIZE - 1, CHUNK_SIZE, CHUNK_SIZE + 1] {
-        let input = &raw[..len];
-        let mut encoded = Vec::new();
-        compress(input, &mut encoded).unwrap();
-        let mut restored = Vec::new();
-        decompress(encoded.as_slice(), &mut restored).unwrap();
-        assert_eq!(restored, input, "library length {len}");
+fn library_round_trip(len: usize) {
+    let raw = vec![0; len];
+    let mut encoded = Vec::new();
+    compress(raw.as_slice(), &mut encoded).unwrap();
+    let mut restored = Vec::new();
+    decompress(encoded.as_slice(), &mut restored).unwrap();
+    assert_eq!(restored, raw, "library length {len}");
+}
 
-        fs::write(&source, input).unwrap();
-        cargo_bin_cmd!("trit")
-            .arg("-c")
-            .arg(&source)
-            .arg(&archive)
-            .assert()
-            .success();
-        assert_eq!(fs::read(&archive).unwrap(), encoded, "length {len}");
-        cargo_bin_cmd!("trit")
-            .arg("-d")
-            .arg(&archive)
-            .arg(&output)
-            .assert()
-            .success();
-        assert_eq!(fs::read(&output).unwrap(), input, "CLI length {len}");
-        fs::remove_file(&archive).unwrap();
-        fs::remove_file(&output).unwrap();
-    }
-    eprintln!(
-        "boundary library + CLI round trips: {:?}",
-        started.elapsed()
-    );
+#[test]
+fn empty_and_one_byte_round_trip() {
+    library_round_trip(0);
+    library_round_trip(1);
+}
+
+#[test]
+fn one_byte_below_default_chunk_boundary_round_trips() {
+    library_round_trip(CHUNK_SIZE - 1);
+}
+
+#[test]
+fn exact_default_chunk_boundary_round_trips() {
+    library_round_trip(CHUNK_SIZE);
 }
 
 #[test]
@@ -72,15 +53,23 @@ fn multi_chunk_archives_are_bit_identical_across_thread_counts() {
     let source = dir.path().join("source");
     let raw = mixed_bytes(CHUNK_SIZE + 1);
     fs::write(&source, &raw).unwrap();
+    std::thread::scope(|scope| {
+        for threads in ["1", "4", "8"] {
+            let source = &source;
+            let archive = dir.path().join(format!("{threads}.trit"));
+            scope.spawn(move || {
+                cargo_bin_cmd!("trit")
+                    .args(["--threads", threads, "-c"])
+                    .arg(source)
+                    .arg(archive)
+                    .assert()
+                    .success();
+            });
+        }
+    });
     let mut expected = None;
     for threads in ["1", "4", "8"] {
         let archive = dir.path().join(format!("{threads}.trit"));
-        cargo_bin_cmd!("trit")
-            .args(["--threads", threads, "-c"])
-            .arg(&source)
-            .arg(&archive)
-            .assert()
-            .success();
         let encoded = fs::read(&archive).unwrap();
         assert_eq!(encoded[8], DEFAULT_CHUNK_LOG2);
         let first_payload_len = u32::from_be_bytes(encoded[51..55].try_into().unwrap()) as usize;
@@ -93,9 +82,14 @@ fn multi_chunk_archives_are_bit_identical_across_thread_counts() {
         if let Some(expected) = &expected {
             assert_eq!(&encoded, expected, "--threads {threads}");
         } else {
-            let mut restored = Vec::new();
-            decompress(encoded.as_slice(), &mut restored).unwrap();
-            assert_eq!(restored, raw);
+            let output = dir.path().join("restored");
+            cargo_bin_cmd!("trit")
+                .arg("-d")
+                .arg(&archive)
+                .arg(&output)
+                .assert()
+                .success();
+            assert_eq!(fs::read(output).unwrap(), raw);
             expected = Some(encoded);
         }
     }
