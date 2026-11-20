@@ -20,10 +20,10 @@ def files(patterns):
     return paths
 
 
-def batch(data, size, length, device):
+def batch(data, size, length, device, generator=None):
     if len(data) < length:
         raise ValueError("split is shorter than sequence length")
-    starts = torch.randint(len(data) - length + 1, (size,))
+    starts = torch.randint(len(data) - length + 1, (size,), generator=generator)
     targets = torch.stack([data[i:i+length] for i in starts])
     inputs = torch.cat((torch.zeros(size, 1, dtype=torch.long), targets[:, :-1]), 1)
     return inputs.to(device), targets.to(device)
@@ -85,10 +85,11 @@ def main():
         optimizer.step()
         if step == 1 or step % args.eval_every == 0 or step == args.steps:
             model.eval()
+            validation_rng = torch.Generator().manual_seed(args.seed + step)
             with torch.no_grad():
                 losses = []
                 for _ in range(args.eval_batches):
-                    x, y = batch(validation, args.batch_size, args.seq_len, args.device)
+                    x, y = batch(validation, args.batch_size, args.seq_len, args.device, validation_rng)
                     losses.append(F.cross_entropy(model(x).reshape(-1, 256), y.flatten()).item())
             print(f"step={step} train_loss={loss.item():.4f} eval_loss={np.mean(losses):.4f}", flush=True)
             print("zero_ratio=" + json.dumps(model.zero_ratios(), sort_keys=True), flush=True)

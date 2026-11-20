@@ -187,6 +187,16 @@ def test_eval_and_resume(tmp_path):
     assert isinstance(safe_ckpt['config'], dict)
     assert safe_ckpt['rng'].dtype == torch.uint8
     assert ckpt['step'] == 2
+    command[command.index('--steps')+1] = '3'
+    subprocess.run(command + ['--resume', str(checkpoint)], capture_output=True, check=True)
+    resumed, resumed_ckpt = load_checkpoint(checkpoint)
+    uninterrupted_path = tmp_path/'uninterrupted.pt'
+    command[command.index('--checkpoint')+1] = str(uninterrupted_path)
+    subprocess.run(command, capture_output=True, check=True)
+    uninterrupted, uninterrupted_ckpt = load_checkpoint(uninterrupted_path)
+    for name, tensor in resumed.state_dict().items():
+        assert torch.equal(tensor, uninterrupted.state_dict()[name]), name
+    assert torch.equal(resumed_ckpt['rng'], uninterrupted_ckpt['rng'])
     spec = importlib.util.spec_from_file_location('tssm_eval', ROOT/'tools/tssm-train/eval.py')
     evaluation = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(evaluation)
