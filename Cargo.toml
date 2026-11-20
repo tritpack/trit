@@ -17,6 +17,8 @@ repository = "https://github.com/tritpack/trit"
 
 [workspace.dependencies]
 trit-core = { path = "crates/trit-core" }
+trit-rans = { path = "crates/trit-rans" }
+trit-lz = { path = "crates/trit-lz" }
 trit-ssm = { path = "crates/trit-ssm" }
 
 [workspace.lints.rust]
@@ -25,3 +27,6 @@ unsafe_code = "forbid"
 [profile.release]
 lto = true
 codegen-units = 1
+
+[profile.test]
+opt-level = 2

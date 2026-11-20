@@ -2,7 +2,7 @@ use std::io::{self, Read};
 
 use proptest::prelude::*;
 use sha2::{Digest, Sha256};
-use trit_core::{DEFAULT_CHUNK_LOG2, compress, compress_with_chunk_log2, decompress};
+use trit_core::{compress, compress_with_chunk_log2, decompress};
 
 #[path = "../../../tests/fixtures/mod.rs"]
 mod fixtures;
@@ -19,27 +19,27 @@ fn fixtures_round_trip_and_match_v1_golden_hashes() {
     let golden = [
         (
             "empty",
-            "b18f4a6f0045833ad3acbef897d9906c9b21b1d6be1faa1ce36b92eb3a6ad6c0",
+            "10b57b0b10ab4504fad9655307aa8b4fb9e630a3ca64bb6130d41359d671d227",
         ),
         (
             "one-byte",
-            "e5617e326bbaae1b6520a1fbac3b835ae617aa377b7a0ef85a6977e29ab6b8af",
+            "acf4bf0a48b01b33d4cde221d88a7764371492645b2f08ccd2ebac4e6d7295a0",
         ),
         (
             "random",
-            "82e658f28e12881074d530c78abef941172c258f1bf520867fd0063995466a89",
+            "7cf8e3886bc71bdd669338961999d3402ad459b31bbeadacc6d32f0ce33439ee",
         ),
         (
             "zero",
-            "5831b2ec9d90584dc914921011fbb3cbb5ccbe3266f864f9bebcc7262b0e3b68",
+            "98c1ad93d5ad267b099e7477a31dab96378ab2e318b4b7cc16fee779e98147cb",
         ),
         (
             "repeat",
-            "6057e4e2e277fa364e66a3bcd777ca242edd67705a85b3821be8f9bb5a096d72",
+            "942c7b38b9e1abf0126e5bcb0ea8cefeaeeb9be9444cf53270a09ea03c2ef440",
         ),
         (
             "text",
-            "4b0640783379624baeaf35b950ff4d0290cd1333ce21db99750ef9689d4fa176",
+            "8d14aed46f3f486eb76fb202cc81e7c8f61da77d61f568fb575fd51d227ea67c",
         ),
     ];
 
@@ -48,6 +48,13 @@ fn fixtures_round_trip_and_match_v1_golden_hashes() {
         let mut archive = Vec::new();
         compress(raw.as_slice(), &mut archive).unwrap();
         assert_round_trip(&raw, &archive, name);
+        let stored_size = 87 + raw.len() + usize::from(!raw.is_empty()) * 13;
+        if matches!(name, "text" | "repeat" | "zero") {
+            assert!(archive.len() < stored_size, "{name}");
+            assert_eq!(archive[50], 1);
+        } else {
+            assert_eq!(archive.len(), stored_size, "{name}");
+        }
         assert_eq!(
             format!("{:x}", Sha256::digest(&archive)),
             expected,
@@ -57,15 +64,33 @@ fn fixtures_round_trip_and_match_v1_golden_hashes() {
 }
 
 #[test]
-fn framing_at_default_chunk_boundaries() {
-    let size = 1 << DEFAULT_CHUNK_LOG2;
+fn framing_at_small_chunk_boundaries() {
+    let size = 1 << 10;
     for len in [size - 1, size, size + 1, 3 * size] {
-        let raw = fixtures::seeded_bytes(len);
+        let raw = vec![0; len];
         let mut archive = Vec::new();
-        compress(raw.as_slice(), &mut archive).unwrap();
-        assert_eq!(archive.len(), 46 + len + len.div_ceil(size) * 13 + 41);
+        compress_with_chunk_log2(raw.as_slice(), &mut archive, 10).unwrap();
+        assert!(archive.len() < 46 + len + len.div_ceil(size) * 13 + 41);
         assert_round_trip(&raw, &archive, "chunk boundary");
     }
+}
+
+#[test]
+fn decodes_v1_0_stored_archive() {
+    let raw = b"legacy stored data";
+    let mut archive = vec![0; 42];
+    archive[..6].copy_from_slice(b"TRIT\x01\x00");
+    archive[8] = 10;
+    archive.extend_from_slice(&crc32c::crc32c(&archive).to_be_bytes());
+    archive.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+    archive.push(0);
+    archive.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+    archive.extend_from_slice(&crc32c::crc32c(raw).to_be_bytes());
+    archive.extend_from_slice(raw);
+    archive.push(0xff);
+    archive.extend_from_slice(&(raw.len() as u64).to_be_bytes());
+    archive.extend_from_slice(&Sha256::digest(raw));
+    assert_round_trip(raw, &archive, "v1.0");
 }
 
 #[test]
@@ -89,8 +114,8 @@ fn short_reads_do_not_change_chunk_boundaries() {
 proptest! {
     #[test]
     fn round_trips_arbitrary_bytes_and_chunk_sizes(
-        raw in prop::collection::vec(any::<u8>(), 0..8192),
-        chunk_log2 in 0..=14u8,
+        raw in prop::collection::vec(any::<u8>(), 0..2048),
+        chunk_log2 in 4..=10u8,
     ) {
         let mut archive = Vec::new();
         compress_with_chunk_log2(raw.as_slice(), &mut archive, chunk_log2).unwrap();

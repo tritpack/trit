@@ -9,7 +9,7 @@ use clap::Parser;
 use tempfile::NamedTempFile;
 
 #[derive(Parser)]
-#[command(version, about = "Write or read a stored .trit archive")]
+#[command(version, about = "Write or read a .trit archive")]
 #[command(group(clap::ArgGroup::new("mode").required(true).args(["compress", "decompress"])))]
 struct Args {
     /// Write a .trit archive.

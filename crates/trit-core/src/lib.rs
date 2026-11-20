@@ -1,21 +1,25 @@
-//! Streaming reader and writer for stored .trit v1 archives.
+//! Streaming reader and writer for .trit v1 archives.
+
+mod modeled;
 
 use std::io::{self, Read, Write};
 
 use crc32c::crc32c;
 use sha2::{Digest, Sha256};
+use trit_ssm::BASELINE_MODEL_ID;
 
 pub const DEFAULT_CHUNK_LOG2: u8 = 22;
 pub const MAX_CHUNK_LOG2: u8 = 22;
 
 const MAGIC: &[u8; 4] = b"TRIT";
-const VERSION: [u8; 2] = [1, 0];
+const VERSION: [u8; 2] = [1, 1];
 const HEADER_LEN: usize = 42;
 const FRAME_FIELDS_LEN: usize = 9;
 const STORED: u8 = 0;
+const MODELED: u8 = 1;
 const END: u8 = 0xff;
 
-/// Writes a deterministic stored archive in chunks of up to 4 MiB.
+/// Writes a deterministic archive in independent chunks of up to 4 MiB.
 pub fn compress(input: impl Read, output: impl Write) -> io::Result<()> {
     compress_with_chunk_log2(input, output, DEFAULT_CHUNK_LOG2)
 }
@@ -33,12 +37,15 @@ pub fn compress_with_chunk_log2(
     header[..4].copy_from_slice(MAGIC);
     header[4..6].copy_from_slice(&VERSION);
     header[8] = chunk_log2;
+    header[9] = BASELINE_MODEL_ID.id;
+    header[10..].copy_from_slice(&BASELINE_MODEL_ID.weights_hash);
     output.write_all(&header)?;
     output.write_all(&crc32c(&header).to_be_bytes())?;
 
     let mut chunk = vec![0; max_chunk];
     let mut sha = Sha256::new();
     let mut total_len = 0;
+    let mut pipeline = modeled::Pipeline::new();
     loop {
         let len = fill_chunk(&mut input, &mut chunk)?;
         if len == 0 {
@@ -48,14 +55,21 @@ pub fn compress_with_chunk_log2(
         total_len = add_length(total_len, len)?;
         sha.update(payload);
 
+        let modeled = pipeline.encode(payload);
+        let (mode, encoded) = if modeled.len() < len {
+            (MODELED, modeled.as_slice())
+        } else {
+            (STORED, payload)
+        };
+
         let len_bytes = (len as u32).to_be_bytes();
         let mut frame = [0; 4 + FRAME_FIELDS_LEN];
         frame[..4].copy_from_slice(&len_bytes);
-        frame[4] = STORED;
-        frame[5..9].copy_from_slice(&len_bytes);
+        frame[4] = mode;
+        frame[5..9].copy_from_slice(&(encoded.len() as u32).to_be_bytes());
         frame[9..13].copy_from_slice(&crc32c(payload).to_be_bytes());
         output.write_all(&frame)?;
-        output.write_all(payload)?;
+        output.write_all(encoded)?;
     }
 
     let mut trailer = [0; 41];
@@ -65,7 +79,7 @@ pub fn compress_with_chunk_log2(
     output.write_all(&trailer)
 }
 
-/// Reads and verifies one stored archive, rejecting any trailing bytes.
+/// Reads and verifies one archive, rejecting any trailing bytes.
 ///
 /// The writer can receive verified chunks before a later error. Use a
 /// temporary destination if output must only become visible on success.
@@ -74,6 +88,8 @@ pub fn decompress(mut input: impl Read, mut output: impl Write) -> io::Result<()
     let mut sha = Sha256::new();
     let mut total_len = 0;
     let mut chunk = Vec::new();
+    let mut payload = Vec::new();
+    let mut pipeline = modeled::Pipeline::new();
 
     loop {
         let mut raw_len_bytes = [0; 4];
@@ -88,17 +104,26 @@ pub fn decompress(mut input: impl Read, mut output: impl Write) -> io::Result<()
         }
 
         let fields = read_array::<FRAME_FIELDS_LEN>(&mut input)?;
-        if fields[0] != STORED {
+        if fields[0] != STORED && fields[0] != MODELED {
             return Err(invalid("unsupported chunk mode"));
         }
         let comp_len = u32::from_be_bytes(fields[1..5].try_into().unwrap());
-        if comp_len as usize != raw_len {
+        if fields[0] == STORED && comp_len as usize != raw_len {
             return Err(invalid("stored chunk lengths do not match"));
+        }
+        if fields[0] == MODELED && (comp_len == 0 || comp_len as usize >= raw_len) {
+            return Err(invalid("invalid modeled chunk length"));
         }
         let raw_crc = u32::from_be_bytes(fields[5..9].try_into().unwrap());
 
         chunk.resize(raw_len, 0);
-        input.read_exact(&mut chunk)?;
+        if fields[0] == STORED {
+            input.read_exact(&mut chunk)?;
+        } else {
+            payload.resize(comp_len as usize, 0);
+            input.read_exact(&mut payload)?;
+            pipeline.decode(&payload, &mut chunk)?;
+        }
         if crc32c(&chunk) != raw_crc {
             return Err(invalid("chunk CRC32C mismatch"));
         }
@@ -130,7 +155,7 @@ fn read_header(input: &mut impl Read) -> io::Result<usize> {
     if &header[..4] != MAGIC {
         return Err(invalid("invalid .trit magic"));
     }
-    if header[4..6] != VERSION {
+    if header[4] != 1 || header[5] > VERSION[1] {
         return Err(invalid("unsupported .trit version"));
     }
     if header[6..8] != [0; 2] {

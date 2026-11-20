@@ -42,7 +42,7 @@ fn rejects_unsupported_headers_even_with_a_valid_crc() {
     for (index, value, reason) in [
         (0, b'X', "magic"),
         (4, 2, "version"),
-        (5, 1, "version"),
+        (5, 2, "version"),
         (7, 1, "flags"),
         (8, MAX_CHUNK_LOG2 + 1, "chunk_log2"),
         (9, 1, "model ID"),
@@ -61,13 +61,28 @@ fn refuses_invalid_lengths_and_modes_before_reading_payload() {
     for (offset, pattern, reason) in [
         (0, &[0, 0, 0, 0][..], "raw chunk length"),
         (0, &[0x7f, 0xff, 0xff, 0xff], "raw chunk length"),
-        (4, &[1], "chunk mode"),
+        (4, &[2], "chunk mode"),
         (5, &[0xff; 4], "chunk lengths"),
     ] {
         let mut bytes = archive();
         let start = HEADER_LEN + offset;
         bytes[start..start + pattern.len()].copy_from_slice(pattern);
         assert_invalid(&bytes[..HEADER_LEN + FRAME_LEN], reason);
+    }
+}
+
+#[test]
+fn rejects_corrupt_modeled_payload_and_invalid_lengths() {
+    let mut bytes = Vec::new();
+    compress_with_chunk_log2(&vec![0; 2048][..], &mut bytes, 10).unwrap();
+    assert_eq!(bytes[HEADER_LEN + 4], 1);
+    let mut corrupt = bytes.clone();
+    corrupt[HEADER_LEN + FRAME_LEN + 4] ^= 0x40;
+    assert!(decompress(corrupt.as_slice(), io::sink()).is_err());
+    for len in [0u32, 1024, u32::MAX] {
+        let mut corrupt = bytes.clone();
+        corrupt[HEADER_LEN + 5..HEADER_LEN + 9].copy_from_slice(&len.to_be_bytes());
+        assert_invalid(&corrupt[..HEADER_LEN + FRAME_LEN], "modeled chunk length");
     }
 }
 
