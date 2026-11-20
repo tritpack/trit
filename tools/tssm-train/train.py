@@ -72,7 +72,7 @@ def main():
         optimizer.load_state_dict(ckpt["optimizer"])
         torch.set_rng_state(ckpt["rng"].cpu())
         if args.device == "cuda" and ckpt.get("cuda_rng") is not None:
-            torch.cuda.set_rng_state_all(ckpt["cuda_rng"])
+            torch.cuda.set_rng_state_all([state.cpu() for state in ckpt["cuda_rng"]])
     for step in range(ckpt.get("step", 0)+1, args.steps+1):
         model.train()
         x, y = batch(training, args.batch_size, args.seq_len, args.device)
