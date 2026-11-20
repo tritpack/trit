@@ -1,0 +1,25 @@
+# trit-bench
+
+```sh
+scripts/fetch-corpus.sh # default: ~/.cache/trit-bench/canterbury
+cargo run --release -p trit-bench -- \
+  --corpus-dir ~/.cache/trit-bench/canterbury --runs 5 --md bench.md --csv bench.csv
+```
+
+Without `--corpus-dir`, only generated fixtures run. The directory should contain
+only corpus files (loaded in sorted order, non-recursively). Generated fixtures
+mirror `tests/fixtures/mod.rs`: empty, one byte, seeded random and zero 1 MiB,
+256 KiB periodic bytes, and UTF-8 text. No external codec executables are used.
+zstd and xz use their default single-threaded encoders, at levels 3/19 and 6/9.
+
+Each file/codec gets one warm-up compress/decompress pair and then N timed pairs.
+Every pair is verified byte-exact outside the timers. Allocations and codec setup
+are included; input loading and report writing are excluded. Even-N medians
+average the two middle durations. Totals sum file sizes and per-file median
+durations, not throughput averages. MB means 1,000,000 original bytes; ratio is
+compressed/original, with N/A for empty inputs. Sizes are deterministic, times
+are machine-dependent. Failures exit nonzero. Markdown is always printed.
+
+The fetch script pins the Canterbury archive and each extracted file by SHA-256,
+revalidates cached files, and supports Linux `sha256sum` and macOS `shasum`.
+Pass a directory as its first argument to override the external cache location.
