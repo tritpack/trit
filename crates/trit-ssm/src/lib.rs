@@ -19,6 +19,9 @@ mod counter;
 pub mod fixed;
 mod mixer;
 mod models;
+pub mod qmath;
+pub mod ternary;
+pub mod tssm;
 
 pub use adapter::ByteToBit;
 pub use counter::Counter;
