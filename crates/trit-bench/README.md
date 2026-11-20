@@ -17,6 +17,10 @@ of seeded word text, fixed-width records and random bytes, eight full 4 MiB
 chunks, so multi-threaded scaling is measurable; every Canterbury file fits in
 one chunk. No external codec executables are used.
 zstd and xz use their default single-threaded encoders, at levels 3/19 and 6/9.
+`zpaq -m5` is the paq-family context-mixing bar: unmodified libzpaq 7.15 (public
+domain, vendored in `crates/trit-bench-zpaq`) at its strongest built-in method,
+single-threaded, one 16 MiB block per file, with its default per-segment SHA-1.
+It skips `generated/multi-chunk-32m`, which only measures trit thread scaling.
 
 Each file/codec gets one warm-up compress/decompress pair and then N timed pairs.
 Every pair is verified byte-exact outside the timers. Allocations and codec setup

@@ -9,6 +9,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+trit-bench-zpaq.workspace = true
 trit-core.workspace = true
 zstd = "0.13"
 xz2 = "0.1"

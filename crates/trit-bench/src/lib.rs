@@ -12,11 +12,14 @@ pub struct Sample {
 pub fn generated() -> Vec<Sample> {
     let mut samples = fixtures(1 << 20);
     samples.push(Sample {
-        name: "generated/multi-chunk-32m".into(),
+        name: MULTI_CHUNK_NAME.into(),
         data: multi_chunk(MULTI_CHUNK_LEN),
     });
     samples
 }
+
+/// Measures trit thread scaling only, so slow baselines skip it.
+pub const MULTI_CHUNK_NAME: &str = "generated/multi-chunk-32m";
 
 /// Eight full 4 MiB chunks, so every thread of an 8-core run gets one.
 pub const MULTI_CHUNK_LEN: usize = 32 << 20;
@@ -138,6 +141,7 @@ enum Codec {
     Trit(usize),
     Zstd(i32),
     Xz(u32),
+    Zpaq(&'static str),
 }
 impl Codec {
     fn name(self) -> String {
@@ -148,6 +152,7 @@ impl Codec {
             Self::Zstd(_) => "zstd -19".into(),
             Self::Xz(6) => "xz -6".into(),
             Self::Xz(_) => "xz -9".into(),
+            Self::Zpaq(_) => "zpaq -m5".into(),
         }
     }
     fn compress(self, input: &[u8]) -> io::Result<Vec<u8>> {
@@ -168,13 +173,18 @@ impl Codec {
                 enc.write_all(input)?;
                 enc.finish()
             }
+            Self::Zpaq(method) => trit_bench_zpaq::compress(input, method),
         }
+    }
+    fn runs_on(self, sample: &Sample) -> bool {
+        !matches!(self, Self::Zpaq(_)) || sample.name != MULTI_CHUNK_NAME
     }
     fn decompress(self, input: &[u8]) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
         match self {
             Self::Trit(threads) => trit_core::decompress_with_threads(input, &mut out, threads)?,
             Self::Zstd(_) => return zstd::stream::decode_all(input),
+            Self::Zpaq(_) => return trit_bench_zpaq::decompress(input),
             Self::Xz(_) => {
                 xz2::read::XzDecoder::new(input).read_to_end(&mut out)?;
             }
@@ -263,11 +273,12 @@ pub fn benchmark(samples: &[Sample], runs: usize, threads: usize) -> io::Result<
         Codec::Zstd(19),
         Codec::Xz(6),
         Codec::Xz(9),
+        Codec::Zpaq("5"),
     ]);
     for codec in codecs {
         let (mut raw, mut packed, mut enc_total, mut dec_total) =
             (0, 0, Duration::ZERO, Duration::ZERO);
-        for sample in samples {
+        for sample in samples.iter().filter(|s| codec.runs_on(s)) {
             let warm = codec.compress(&sample.data)?;
             verify(&sample.data, &codec.decompress(&warm)?)?;
             let mut enc = Vec::with_capacity(runs);
@@ -312,12 +323,13 @@ mod tests {
     #[test]
     fn generated_round_trips_and_reports() {
         let report = benchmark(&fixtures(4096), 1, 1).unwrap();
-        assert_eq!(report.markdown.lines().count(), 37);
-        assert_eq!(report.csv.lines().count(), 36);
-        assert_eq!(report.markdown.matches("| TOTAL |").count(), 5);
-        assert_eq!(report.markdown.matches("| N/A |").count(), 5);
-        let report = benchmark(&fixtures(4096), 1, 3).unwrap();
+        assert_eq!(report.markdown.lines().count(), 44);
+        assert_eq!(report.csv.lines().count(), 43);
         assert_eq!(report.markdown.matches("| TOTAL |").count(), 6);
+        assert_eq!(report.markdown.matches("| N/A |").count(), 6);
+        assert_eq!(report.markdown.matches("| zpaq -m5 |").count(), 7);
+        let report = benchmark(&fixtures(4096), 1, 3).unwrap();
+        assert_eq!(report.markdown.matches("| TOTAL |").count(), 7);
         assert_eq!(report.markdown.matches("| trit --threads 3 |").count(), 7);
         assert!(report.csv.contains("ratio_compressed_over_original"));
     }
@@ -332,11 +344,28 @@ mod tests {
     }
 
     #[test]
+    fn zpaq_skips_multi_chunk_sample() {
+        let samples = [Sample {
+            name: MULTI_CHUNK_NAME.into(),
+            data: multi_chunk(1 << 12),
+        }];
+        let report = benchmark(&samples, 1, 1).unwrap();
+        assert_eq!(report.markdown.matches(MULTI_CHUNK_NAME).count(), 5);
+        assert!(report.markdown.contains("| TOTAL | zpaq -m5 | 0 | 0 |"));
+    }
+
+    #[test]
     fn empty_and_errors() {
-        assert_eq!(benchmark(&[], 1, 1).unwrap().markdown.lines().count(), 7);
+        assert_eq!(benchmark(&[], 1, 1).unwrap().markdown.lines().count(), 8);
         assert!(benchmark(&[], 0, 1).is_err());
         assert!(verify(b"a", b"b").is_err());
-        for codec in [Codec::Trit(1), Codec::Trit(2), Codec::Zstd(3), Codec::Xz(6)] {
+        for codec in [
+            Codec::Trit(1),
+            Codec::Trit(2),
+            Codec::Zstd(3),
+            Codec::Xz(6),
+            Codec::Zpaq("5"),
+        ] {
             assert!(codec.decompress(b"invalid").is_err());
         }
     }

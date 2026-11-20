@@ -769,9 +769,17 @@ dependencies = [
 name = "trit-bench"
 version = "0.1.0"
 dependencies = [
+ "trit-bench-zpaq",
  "trit-core",
  "xz2",
  "zstd",
+]
+
+[[package]]
+name = "trit-bench-zpaq"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

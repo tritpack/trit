@@ -1,0 +1,15 @@
+[package]
+name = "trit-bench-zpaq"
+version.workspace = true
+edition.workspace = true
+license = "Unlicense AND MIT"
+repository.workspace = true
+publish = false
+description = "Benchmark-only bindings to the vendored, unmodified libzpaq 7.15"
+
+# Not `lints.workspace`: the workspace forbids unsafe code, which this FFI shim needs.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[build-dependencies]
+cc = "1"

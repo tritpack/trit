@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/trit-bench",
+    "crates/trit-bench-zpaq",
     "crates/trit-cli",
     "crates/trit-core",
     "crates/trit-lz",
@@ -16,6 +17,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/tritpack/trit"
 
 [workspace.dependencies]
+trit-bench-zpaq = { path = "crates/trit-bench-zpaq" }
 trit-core = { path = "crates/trit-core" }
 trit-rans = { path = "crates/trit-rans" }
 trit-lz = { path = "crates/trit-lz" }
