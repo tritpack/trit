@@ -6,6 +6,33 @@ use crate::{
     tssm::Tssm,
 };
 
+struct StageClock<'a, const ENABLED: bool> {
+    start: Option<std::time::Instant>,
+    ns: &'a mut [u128; 9],
+}
+
+impl<'a, const ENABLED: bool> StageClock<'a, ENABLED> {
+    fn new(ns: &'a mut [u128; 9]) -> Self {
+        Self {
+            start: if ENABLED {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            },
+            ns,
+        }
+    }
+
+    #[inline]
+    fn lap(&mut self, stage: usize) {
+        if ENABLED {
+            let now = std::time::Instant::now();
+            self.ns[stage] += now.duration_since(self.start.unwrap()).as_nanos();
+            self.start = Some(now);
+        }
+    }
+}
+
 fn rmsnorm(u: &[i16], gain: &[i16], out: &mut [i16]) {
     let ss: i64 = u.iter().map(|&x| i64::from(x) * i64::from(x)).sum();
     let r = isqrt((ss as u64 >> u.len().ilog2()) + 1);
@@ -47,7 +74,8 @@ fn conv4(x: i16, past: &[i16; 3], taps: &[i8], bias: i16) -> i16 {
 #[derive(Clone)]
 struct State {
     s: Vec<i32>,
-    history: Vec<[i16; 3]>,
+    history: [Vec<i16>; 3],
+    conv_w: [Vec<i16>; 4],
     cursor: usize,
 }
 
@@ -58,6 +86,7 @@ pub struct TernarySsm {
     states: Vec<State>,
     dist: Dist256,
     first: Vec<Projection>,
+    silu_wide: Vec<i32>,
 }
 
 #[derive(Clone)]
@@ -102,10 +131,21 @@ impl TernarySsm {
                 p
             })
             .collect();
-        let states = (0..c.layers)
-            .map(|_| State {
+        let silu_wide = w.silu.iter().map(|&x| i32::from(x)).collect();
+        let states = w
+            .layers
+            .iter()
+            .map(|l| State {
                 s: vec![0; c.d_inner() * usize::from(c.d_state)],
-                history: vec![[0; 3]; c.d_inner()],
+                history: std::array::from_fn(|_| vec![0; c.d_inner()]),
+                conv_w: std::array::from_fn(|k| {
+                    l.conv_w
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|w| i16::from(w[k]))
+                        .collect()
+                }),
                 cursor: 0,
             })
             .collect();
@@ -114,6 +154,7 @@ impl TernarySsm {
             states,
             dist: [256; 256],
             first,
+            silu_wide,
         };
         result.reset();
         result
@@ -124,6 +165,15 @@ impl TernarySsm {
     }
 
     fn forward_impl<const REFERENCE: bool>(&mut self, byte: u8) {
+        self.forward_staged::<REFERENCE, false>(byte, &mut [0; 9]);
+    }
+
+    fn forward_staged<const REFERENCE: bool, const PROFILE: bool>(
+        &mut self,
+        byte: u8,
+        ns: &mut [u128; 9],
+    ) {
+        let mut clock = StageClock::<PROFILE>::new(ns);
         let w = self.model.weights();
         let c = w.config;
         let d = usize::from(c.d_model);
@@ -161,19 +211,35 @@ impl TernarySsm {
                 dtr.copy_from_slice(&p.dtr[..c.heads()]);
             } else {
                 rmsnorm(x, &l.norm, u);
+                clock.lap(8);
                 matvec::<REFERENCE>(&l.in_z, u, z);
                 matvec::<REFERENCE>(&l.in_xs, u, xs);
                 matvec::<REFERENCE>(&l.in_b, u, &mut b);
                 matvec::<REFERENCE>(&l.in_c, u, &mut cc);
                 matvec::<REFERENCE>(&l.in_dtr, u, dtr);
+                clock.lap(1);
             }
-            for (i, v) in xs.iter_mut().enumerate() {
-                let raw = *v;
-                let past = std::array::from_fn(|k| state.history[i][(state.cursor + 2 - k) % 3]);
-                *v = silu(conv4(raw, &past, &l.conv_w[i * 4..i * 4 + 4], l.conv_b[i]));
-                state.history[i][state.cursor] = raw;
+            clock.lap(8);
+            let conv_fast = !REFERENCE
+                && crate::kernels::conv(
+                    xs,
+                    &mut state.history,
+                    &state.conv_w,
+                    &l.conv_b,
+                    &self.silu_wide,
+                    state.cursor,
+                );
+            if !conv_fast {
+                let past_indices = std::array::from_fn::<_, 3, _>(|k| (state.cursor + 2 - k) % 3);
+                for (i, v) in xs.iter_mut().enumerate() {
+                    let raw = *v;
+                    let past = past_indices.map(|j| state.history[j][i]);
+                    *v = silu(conv4(raw, &past, &l.conv_w[i * 4..i * 4 + 4], l.conv_b[i]));
+                    state.history[state.cursor][i] = raw;
+                }
             }
             state.cursor = (state.cursor + 1) % 3;
+            clock.lap(2);
             for (h, &raw) in dtr.iter().enumerate() {
                 let k = (rshr(i64::from(raw), 4) + 512).clamp(0, 1023) as usize;
                 let dt = i64::from(l.dt[h * 1024 + k]);
@@ -192,9 +258,9 @@ impl TernarySsm {
                         },
                         &mut y[range],
                     );
-                for p in 0..usize::from(c.head_dim) {
-                    let i = h * usize::from(c.head_dim) + p;
-                    if !fast {
+                if !fast {
+                    for p in 0..usize::from(c.head_dim) {
+                        let i = h * usize::from(c.head_dim) + p;
                         let dx = rshr(dt * i64::from(xs[i]), 12);
                         let s = (&mut state.s[i * 16..i * 16 + 16]).try_into().unwrap();
                         let acc = recurrent(s, &b, &cc, a, dx);
@@ -202,18 +268,28 @@ impl TernarySsm {
                             rshr(acc, 16) + rshr(i64::from(l.d_skip[h]) * i64::from(xs[i]), 12),
                         );
                     }
-                    y[i] = sat16(rshr(i64::from(y[i]) * i64::from(silu(z[i])), 8));
                 }
             }
+            if REFERENCE || !crate::kernels::gate(y, z, &self.silu_wide) {
+                for (y, &z) in y.iter_mut().zip(z.iter()) {
+                    *y = sat16(rshr(i64::from(*y) * i64::from(silu(z)), 8));
+                }
+            }
+            clock.lap(3);
             matvec::<REFERENCE>(&l.out, y, out);
+            clock.lap(4);
             for (v, &o) in x.iter_mut().zip(out.iter()) {
                 *v = sat16(i64::from(*v) + i64::from(o));
             }
+            clock.lap(8);
         }
         rmsnorm(x, &w.final_norm, u);
+        clock.lap(5);
         let mut logits = [0; 256];
         matvec::<REFERENCE>(&w.head, u, &mut logits);
+        clock.lap(6);
         self.dist = softmax(&logits);
+        clock.lap(7);
     }
 }
 
@@ -221,7 +297,9 @@ impl BytePredictor for TernarySsm {
     fn reset(&mut self) {
         for s in &mut self.states {
             s.s.fill(0);
-            s.history.fill([0; 3]);
+            for h in &mut s.history {
+                h.fill(0);
+            }
             s.cursor = 0;
         }
         self.forward(0);
@@ -245,6 +323,42 @@ mod tests {
     use super::*;
     use crate::ternary::TernaryMatrix;
     use crate::tssm::{Config, Layer};
+
+    #[test]
+    #[ignore = "manual default-config per-stage timing"]
+    fn stage_profile() {
+        let path = std::env::var("TSSM_BENCH_WEIGHTS").unwrap();
+        let model = Tssm::parse(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(model.weights().config, Config::DEFAULT);
+        let mut model = TernarySsm::new(model);
+        let bytes: u128 = 100_000;
+        let mut ns = [0; 9];
+        for i in 0..bytes {
+            model.forward_staged::<false, true>((i % 256) as u8, &mut ns);
+            std::hint::black_box(model.predict());
+        }
+        for (name, elapsed) in [
+            "unused",
+            "layer-2 in_proj",
+            "conv+SiLU (both layers)",
+            "state+readout+gate (both layers)",
+            "out_proj (both layers)",
+            "final norm",
+            "head matvec",
+            "softmax",
+            "other (embedding/cache/norm/residual)",
+        ]
+        .iter()
+        .zip(ns)
+        .skip(1)
+        {
+            println!("{name}: {} ns/byte", elapsed / bytes);
+        }
+        println!(
+            "instrumented total: {} ns/byte",
+            ns.iter().sum::<u128>() / bytes
+        );
+    }
 
     fn random(seed: &mut u64) -> u16 {
         *seed ^= *seed << 13;
@@ -305,7 +419,9 @@ mod tests {
                     let mut reference = fast.clone();
                     for s in &mut reference.states {
                         s.s.fill(0);
-                        s.history.fill([0; 3]);
+                        for h in &mut s.history {
+                            h.fill(0);
+                        }
                         s.cursor = 0;
                     }
                     reference.forward_impl::<true>(0);

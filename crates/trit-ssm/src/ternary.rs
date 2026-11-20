@@ -331,6 +331,23 @@ mod tests {
     }
 
     #[test]
+    fn matvec_simd_extremes() {
+        for cols in [16, 65520] {
+            let w: Vec<_> = (0..5 * cols)
+                .map(|i| if (i / cols) % 2 == 0 { -1 } else { 1 })
+                .collect();
+            for shift in [0, 16, 62] {
+                let t = TernaryMatrix::from_weights(5, cols, &w, u16::MAX, shift).unwrap();
+                let u = vec![i16::MIN; cols];
+                let (mut expected, mut got) = ([0; 5], [0; 5]);
+                t.matvec_scalar(&u, &mut expected);
+                t.matvec(&u, &mut got);
+                assert_eq!(got, expected);
+            }
+        }
+    }
+
+    #[test]
     fn requant_matches_spec() {
         assert_eq!(requant(300, 1, 0), 300);
         assert_eq!(requant(3, 1, 1), 2);
