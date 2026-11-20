@@ -740,6 +740,9 @@ dependencies = [
  "crc32c",
  "proptest",
  "sha2",
+ "trit-lz",
+ "trit-rans",
+ "trit-ssm",
 ]
 
 [[package]]

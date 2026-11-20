@@ -1,9 +1,9 @@
 # trit
 
 `trit` is a deterministic, lossless file-compression workspace. This
-milestone implements the stored codec: it frames and checksums files without
-reducing their size. The LZ77 matcher, byte predictor, mixer, rANS coder and
-benchmark runner are not implemented yet.
+codec combines adaptive predictors, an LZ77 match model, a fixed-point mixer,
+and rANS coding. Independent chunks fall back to stored bytes when modeling
+does not reduce their size. The writer emits v1.1; the reader also accepts v1.0.
 
 ```sh
 cargo build --locked --release -p trit-cli
@@ -17,7 +17,7 @@ Decoding verifies every chunk and the complete output before publishing the
 file. Exit codes are 0 for success, 1 for I/O or format errors, and 2 for
 invalid arguments.
 
-See [the stored v1 format](FORMAT.md). Run `cargo test --locked --workspace`
+See [the v1 format](FORMAT.md). Run `cargo test --locked --workspace`
 for round trips, golden archive hashes, and corruption tests. CI runs the
 same suite on Linux x86-64 and macOS ARM64 under the `round-trip` gate.
 
