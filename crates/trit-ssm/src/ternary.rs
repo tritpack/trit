@@ -69,6 +69,8 @@ pub struct TernaryMatrix {
     packed: Vec<u8>,
     /// The same weights unpacked row-major, for [`matvec`](Self::matvec).
     weights: Vec<i8>,
+    /// Sign-extended weights for packed i16 dot products.
+    wide: Vec<i16>,
 }
 
 impl TernaryMatrix {
@@ -108,6 +110,7 @@ impl TernaryMatrix {
             s,
             packed,
             weights: weights.to_vec(),
+            wide: weights.iter().map(|&w| i16::from(w)).collect(),
         })
     }
 
@@ -147,6 +150,7 @@ impl TernaryMatrix {
                 }
             }
         }
+        let wide = weights.iter().map(|&w| i16::from(w)).collect();
         Ok(Self {
             rows,
             cols,
@@ -154,6 +158,7 @@ impl TernaryMatrix {
             s,
             packed: packed.to_vec(),
             weights,
+            wide,
         })
     }
 
@@ -216,14 +221,23 @@ impl TernaryMatrix {
     }
 
     /// Fast kernel, bit-identical to [`matvec_scalar`](Self::matvec_scalar):
-    /// a branch-free multiply-accumulate over the unpacked weights that the
-    /// compiler vectorizes. Integer sums are exact, so the order of additions
-    /// cannot change the result.
+    /// AVX2 packed i16 dot products when available, otherwise portable
+    /// multiply-accumulates (fixed-width at the SSM dimensions). Integer sums
+    /// fit i32, so the order of additions cannot change the result.
     ///
     /// Panics unless `u.len() == cols` and `y.len() == rows`.
     pub fn matvec(&self, u: &[i16], y: &mut [i16]) {
         assert_eq!(u.len(), self.cols);
         assert_eq!(y.len(), self.rows);
+        if crate::kernels::matvec(&self.wide, u, y, self.m, self.s) {
+            return;
+        }
+        match self.cols {
+            32 => return self.matvec_fixed::<32>(u.try_into().unwrap(), y),
+            64 => return self.matvec_fixed::<64>(u.try_into().unwrap(), y),
+            128 => return self.matvec_fixed::<128>(u.try_into().unwrap(), y),
+            _ => {}
+        }
         if self.cols == 0 {
             y.fill(requant(0, self.m, self.s));
             return;
@@ -234,6 +248,16 @@ impl TernaryMatrix {
                 .zip(u)
                 .map(|(&w, &x)| i32::from(w) * i32::from(x))
                 .sum();
+            *out = requant(acc, self.m, self.s);
+        }
+    }
+
+    fn matvec_fixed<const N: usize>(&self, u: &[i16; N], y: &mut [i16]) {
+        for (out, row) in y.iter_mut().zip(self.wide.as_chunks::<N>().0) {
+            let mut acc = 0i32;
+            for i in 0..N {
+                acc += i32::from(row[i]) * i32::from(u[i]);
+            }
             *out = requant(acc, self.m, self.s);
         }
     }
@@ -317,16 +341,20 @@ mod tests {
     }
 
     fn matrix_and_input() -> impl Strategy<Value = (usize, usize, Vec<i8>, Vec<i16>, u16, u8)> {
-        (0usize..12, 0usize..300).prop_flat_map(|(rows, cols)| {
-            (
-                Just(rows),
-                Just(cols),
-                proptest::collection::vec(-1i8..=1, rows * cols),
-                proptest::collection::vec(any::<i16>(), cols),
-                any::<u16>(),
-                0u8..=MAX_SHIFT,
-            )
-        })
+        (
+            0usize..12,
+            prop_oneof![0usize..300, Just(32), Just(64), Just(128)],
+        )
+            .prop_flat_map(|(rows, cols)| {
+                (
+                    Just(rows),
+                    Just(cols),
+                    proptest::collection::vec(-1i8..=1, rows * cols),
+                    proptest::collection::vec(any::<i16>(), cols),
+                    any::<u16>(),
+                    0u8..=MAX_SHIFT,
+                )
+            })
     }
 
     proptest! {
@@ -338,6 +366,13 @@ mod tests {
             let mut b = vec![0; rows];
             t.matvec_scalar(&u, &mut a);
             t.matvec(&u, &mut b);
+            prop_assert_eq!(&a, &b);
+            match cols {
+                32 => t.matvec_fixed::<32>(u.as_slice().try_into().unwrap(), &mut b),
+                64 => t.matvec_fixed::<64>(u.as_slice().try_into().unwrap(), &mut b),
+                128 => t.matvec_fixed::<128>(u.as_slice().try_into().unwrap(), &mut b),
+                _ => {}
+            }
             prop_assert_eq!(&a, &b);
             for (j, &y) in a.iter().enumerate() {
                 let acc: i64 = (0..cols).map(|i| i64::from(w[j * cols + i]) * i64::from(u[i])).sum();

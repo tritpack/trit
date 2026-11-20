@@ -17,6 +17,7 @@
 mod adapter;
 mod counter;
 pub mod fixed;
+mod kernels;
 pub mod micro_ssm;
 mod mixer;
 mod models;

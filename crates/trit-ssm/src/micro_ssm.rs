@@ -6,14 +6,32 @@ use crate::{
     tssm::Tssm,
 };
 
-fn rmsnorm(u: &[i16], gain: &[i16]) -> Vec<i16> {
+fn rmsnorm(u: &[i16], gain: &[i16], out: &mut [i16]) {
     let ss: i64 = u.iter().map(|&x| i64::from(x) * i64::from(x)).sum();
     let r = isqrt((ss as u64 >> u.len().ilog2()) + 1);
     let inv = (1 << 24) / r;
-    u.iter()
-        .zip(gain)
-        .map(|(&x, &g)| sat16(rshr(i64::from(x) * inv as i64 * i64::from(g), 28)))
-        .collect()
+    for ((&x, &g), y) in u.iter().zip(gain).zip(out) {
+        *y = sat16(rshr(i64::from(x) * inv as i64 * i64::from(g), 28));
+    }
+}
+
+fn recurrent(s: &mut [i32; 16], b: &[i16; 16], c: &[i16; 16], a: i64, dx: i64) -> i64 {
+    for i in 0..16 {
+        s[i] = sat30(rshr(a * i64::from(s[i]), 15) + dx * i64::from(b[i]));
+    }
+    s.iter()
+        .zip(c)
+        .map(|(&s, &c)| i64::from(s) * i64::from(c))
+        .sum()
+}
+
+#[inline]
+fn matvec<const REFERENCE: bool>(m: &crate::ternary::TernaryMatrix, u: &[i16], y: &mut [i16]) {
+    if REFERENCE {
+        m.matvec_scalar(u, y);
+    } else {
+        m.matvec(u, y);
+    }
 }
 
 fn conv4(x: i16, past: &[i16; 3], taps: &[i8], bias: i16) -> i16 {
@@ -39,12 +57,51 @@ pub struct TernarySsm {
     model: Tssm,
     states: Vec<State>,
     dist: Dist256,
+    first: Vec<Projection>,
+}
+
+#[derive(Clone)]
+struct Projection {
+    z: [i16; 128],
+    xs: [i16; 128],
+    b: [i16; 16],
+    c: [i16; 16],
+    dtr: [i16; 4],
 }
 
 impl TernarySsm {
     /// Creates a predictor and processes the virtual initial zero byte.
     pub fn new(model: Tssm) -> Self {
-        let c = model.weights().config;
+        let w = model.weights();
+        let c = w.config;
+        let d = usize::from(c.d_model);
+        let e = c.d_inner();
+        let l = &w.layers[0];
+        let first = w
+            .embedding
+            .chunks_exact(d)
+            .map(|embedding| {
+                let mut x = [0; 64];
+                for (x, &v) in x.iter_mut().zip(embedding) {
+                    *x = i16::from(v) * 4;
+                }
+                let mut u = [0; 64];
+                rmsnorm(&x[..d], &l.norm, &mut u[..d]);
+                let mut p = Projection {
+                    z: [0; 128],
+                    xs: [0; 128],
+                    b: [0; 16],
+                    c: [0; 16],
+                    dtr: [0; 4],
+                };
+                l.in_z.matvec(&u[..d], &mut p.z[..e]);
+                l.in_xs.matvec(&u[..d], &mut p.xs[..e]);
+                l.in_b.matvec(&u[..d], &mut p.b);
+                l.in_c.matvec(&u[..d], &mut p.c);
+                l.in_dtr.matvec(&u[..d], &mut p.dtr[..c.heads()]);
+                p
+            })
+            .collect();
         let states = (0..c.layers)
             .map(|_| State {
                 s: vec![0; c.d_inner() * usize::from(c.d_state)],
@@ -56,34 +113,60 @@ impl TernarySsm {
             model,
             states,
             dist: [256; 256],
+            first,
         };
         result.reset();
         result
     }
 
     fn forward(&mut self, byte: u8) {
+        self.forward_impl::<false>(byte);
+    }
+
+    fn forward_impl<const REFERENCE: bool>(&mut self, byte: u8) {
         let w = self.model.weights();
         let c = w.config;
         let d = usize::from(c.d_model);
-        let n = usize::from(c.d_state);
         let e = c.d_inner();
         let silu = |x: i16| w.silu[((i32::from(x) >> 4).clamp(-2048, 2047) + 2048) as usize];
-        let mut x: Vec<i16> = w.embedding[usize::from(byte) * d..(usize::from(byte) + 1) * d]
-            .iter()
-            .map(|&v| i16::from(v) * 4)
-            .collect();
-        for (l, state) in w.layers.iter().zip(&mut self.states) {
-            let u = rmsnorm(&x, &l.norm);
-            let mut z = vec![0; e];
-            let mut xs = vec![0; e];
-            let mut b = vec![0; n];
-            let mut cc = vec![0; n];
-            let mut dtr = vec![0; c.heads()];
-            l.in_z.matvec(&u, &mut z);
-            l.in_xs.matvec(&u, &mut xs);
-            l.in_b.matvec(&u, &mut b);
-            l.in_c.matvec(&u, &mut cc);
-            l.in_dtr.matvec(&u, &mut dtr);
+        let mut x_buf = [0; 64];
+        let x = &mut x_buf[..d];
+        for (x, &v) in x
+            .iter_mut()
+            .zip(&w.embedding[usize::from(byte) * d..(usize::from(byte) + 1) * d])
+        {
+            *x = i16::from(v) * 4;
+        }
+        let mut u_buf = [0; 64];
+        let u = &mut u_buf[..d];
+        let mut z_buf = [0; 128];
+        let mut xs_buf = [0; 128];
+        let mut y_buf = [0; 128];
+        let mut out_buf = [0; 64];
+        let z = &mut z_buf[..e];
+        let xs = &mut xs_buf[..e];
+        let y = &mut y_buf[..e];
+        let out = &mut out_buf[..d];
+        let mut b = [0; 16];
+        let mut cc = [0; 16];
+        let mut dtr_buf = [0; 4];
+        let dtr = &mut dtr_buf[..c.heads()];
+        for (layer, (l, state)) in w.layers.iter().zip(&mut self.states).enumerate() {
+            if layer == 0 && !REFERENCE {
+                let p = &self.first[usize::from(byte)];
+                z.copy_from_slice(&p.z[..e]);
+                xs.copy_from_slice(&p.xs[..e]);
+                b = p.b;
+                cc = p.c;
+                dtr.copy_from_slice(&p.dtr[..c.heads()]);
+            } else {
+                rmsnorm(x, &l.norm, u);
+                matvec::<REFERENCE>(&l.in_z, u, z);
+                matvec::<REFERENCE>(&l.in_xs, u, xs);
+                matvec::<REFERENCE>(&l.in_b, u, &mut b);
+                matvec::<REFERENCE>(&l.in_c, u, &mut cc);
+                matvec::<REFERENCE>(&l.in_dtr, u, dtr);
+            }
             for (i, v) in xs.iter_mut().enumerate() {
                 let raw = *v;
                 let past = std::array::from_fn(|k| state.history[i][(state.cursor + 2 - k) % 3]);
@@ -91,34 +174,45 @@ impl TernarySsm {
                 state.history[i][state.cursor] = raw;
             }
             state.cursor = (state.cursor + 1) % 3;
-            let mut y = vec![0; e];
             for (h, &raw) in dtr.iter().enumerate() {
                 let k = (rshr(i64::from(raw), 4) + 512).clamp(0, 1023) as usize;
                 let dt = i64::from(l.dt[h * 1024 + k]);
                 let a = i64::from(l.decay[h * 1024 + k]);
+                let range = h * 32..(h + 1) * 32;
+                let fast = !REFERENCE
+                    && crate::kernels::head(
+                        &mut state.s[h * 512..(h + 1) * 512],
+                        &xs[range.clone()],
+                        &b,
+                        &cc,
+                        crate::kernels::Head {
+                            a,
+                            dt,
+                            skip: l.d_skip[h],
+                        },
+                        &mut y[range],
+                    );
                 for p in 0..usize::from(c.head_dim) {
                     let i = h * usize::from(c.head_dim) + p;
-                    let dx = rshr(dt * i64::from(xs[i]), 12);
-                    let mut acc = 0i64;
-                    for j in 0..n {
-                        let s = &mut state.s[i * n + j];
-                        *s = sat30(rshr(a * i64::from(*s), 15) + dx * i64::from(b[j]));
-                        acc += i64::from(*s) * i64::from(cc[j]);
+                    if !fast {
+                        let dx = rshr(dt * i64::from(xs[i]), 12);
+                        let s = (&mut state.s[i * 16..i * 16 + 16]).try_into().unwrap();
+                        let acc = recurrent(s, &b, &cc, a, dx);
+                        y[i] = sat16(
+                            rshr(acc, 16) + rshr(i64::from(l.d_skip[h]) * i64::from(xs[i]), 12),
+                        );
                     }
-                    let read =
-                        sat16(rshr(acc, 16) + rshr(i64::from(l.d_skip[h]) * i64::from(xs[i]), 12));
-                    y[i] = sat16(rshr(i64::from(read) * i64::from(silu(z[i])), 8));
+                    y[i] = sat16(rshr(i64::from(y[i]) * i64::from(silu(z[i])), 8));
                 }
             }
-            let mut out = vec![0; d];
-            l.out.matvec(&y, &mut out);
-            for (v, o) in x.iter_mut().zip(out) {
+            matvec::<REFERENCE>(&l.out, y, out);
+            for (v, &o) in x.iter_mut().zip(out.iter()) {
                 *v = sat16(i64::from(*v) + i64::from(o));
             }
         }
-        let u = rmsnorm(&x, &w.final_norm);
+        rmsnorm(x, &w.final_norm, u);
         let mut logits = [0; 256];
-        w.head.matvec(&u, &mut logits);
+        matvec::<REFERENCE>(&w.head, u, &mut logits);
         self.dist = softmax(&logits);
     }
 }
@@ -149,15 +243,99 @@ impl BytePredictor for TernarySsm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ternary::TernaryMatrix;
+    use crate::tssm::{Config, Layer};
+
+    fn random(seed: &mut u64) -> u16 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed >> 32) as u16
+    }
+
+    fn matrix(rows: usize, cols: usize, seed: &mut u64) -> TernaryMatrix {
+        let data: Vec<i8> = (0..rows * cols)
+            .map(|_| (random(seed) % 3) as i8 - 1)
+            .collect();
+        let m = 1 + random(seed) % 4;
+        let s = 1 + (random(seed) % 6) as u8;
+        TernaryMatrix::from_weights(rows, cols, &data, m, s).unwrap()
+    }
+
+    #[test]
+    fn all_configs_match_uncached_scalar_forward() {
+        let tiny = Tssm::parse(include_bytes!("../tests/data/tiny.tssm")).unwrap();
+        let mut seed = 42;
+        for d_model in [32, 64] {
+            for expand in [1, 2] {
+                for layers in [1, 2] {
+                    let config = Config {
+                        d_model,
+                        expand,
+                        layers,
+                        ..Config::DEFAULT
+                    };
+                    let d = usize::from(d_model);
+                    let e = config.d_inner();
+                    let h = config.heads();
+                    let mut w = tiny.weights().clone();
+                    w.config = config;
+                    w.embedding = (0..256 * d).map(|_| random(&mut seed) as i8).collect();
+                    w.final_norm = (0..d).map(|_| random(&mut seed) as i16).collect();
+                    w.head = matrix(256, d, &mut seed);
+                    w.layers = (0..layers)
+                        .map(|_| Layer {
+                            norm: (0..d).map(|_| random(&mut seed) as i16).collect(),
+                            in_z: matrix(e, d, &mut seed),
+                            in_xs: matrix(e, d, &mut seed),
+                            in_b: matrix(16, d, &mut seed),
+                            in_c: matrix(16, d, &mut seed),
+                            in_dtr: matrix(h, d, &mut seed),
+                            conv_w: (0..e * 4).map(|_| random(&mut seed) as i8).collect(),
+                            conv_b: (0..e).map(|_| random(&mut seed) as i16).collect(),
+                            dt: (0..h * 1024).map(|_| random(&mut seed)).collect(),
+                            decay: (0..h * 1024)
+                                .map(|_| 1 + random(&mut seed) % 32767)
+                                .collect(),
+                            d_skip: (0..h).map(|_| random(&mut seed) as i16).collect(),
+                            out: matrix(d, e, &mut seed),
+                        })
+                        .collect();
+                    let mut fast = TernarySsm::new(Tssm::new(w).unwrap());
+                    let mut reference = fast.clone();
+                    for s in &mut reference.states {
+                        s.s.fill(0);
+                        s.history.fill([0; 3]);
+                        s.cursor = 0;
+                    }
+                    reference.forward_impl::<true>(0);
+                    assert_eq!(fast.dist, reference.dist);
+                    for i in 0..512 {
+                        let byte = if i < 256 {
+                            i as u8
+                        } else {
+                            random(&mut seed) as u8
+                        };
+                        fast.update(byte);
+                        reference.forward_impl::<true>(byte);
+                        assert_eq!(fast.dist, reference.dist, "{config:?}, step {i}");
+                        for (a, b) in fast.states.iter().zip(&reference.states) {
+                            assert_eq!(a.s, b.s);
+                        }
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn norm_edges() {
-        assert_eq!(rmsnorm(&[0; 32], &[4096; 32]), vec![0; 32]);
-        assert_eq!(rmsnorm(&[256; 32], &[4096; 32]), vec![256; 32]);
-        assert!(
-            rmsnorm(&[i16::MIN; 32], &[i16::MIN; 32])
-                .iter()
-                .all(|&v| v > 0)
-        );
+        let mut out = [0; 32];
+        rmsnorm(&[0; 32], &[4096; 32], &mut out);
+        assert_eq!(out, [0; 32]);
+        rmsnorm(&[256; 32], &[4096; 32], &mut out);
+        assert_eq!(out, [256; 32]);
+        rmsnorm(&[i16::MIN; 32], &[i16::MIN; 32], &mut out);
+        assert!(out.iter().all(|&v| v > 0));
     }
     #[test]
     fn conv_edges() {

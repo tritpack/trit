@@ -120,14 +120,22 @@ fn throughput() {
     let path = std::env::var("TSSM_BENCH_WEIGHTS").unwrap();
     let model = Tssm::parse(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(model.weights().config, trit_ssm::tssm::Config::DEFAULT);
+    let bytes: usize = std::env::var("TSSM_BENCH_BYTES")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(100_000);
+    assert!(bytes > 0);
     let mut model = TernarySsm::new(model);
-    let start = std::time::Instant::now();
-    for i in 0..10000 {
-        model.update((i % 256) as u8);
-        std::hint::black_box(model.predict());
+    let mut best = 0;
+    for trial in 1..=5 {
+        model.reset();
+        let start = std::time::Instant::now();
+        for i in 0..bytes {
+            model.update((i % 256) as u8);
+            std::hint::black_box(model.predict());
+        }
+        let rate = bytes as u128 * 1_000_000_000 / start.elapsed().as_nanos();
+        best = best.max(rate);
+        println!("trial {trial}: {rate} bytes/s");
     }
-    println!(
-        "default forward: {} bytes/s",
-        10000u128 * 1_000_000_000 / start.elapsed().as_nanos()
-    );
+    println!("best of 5: {best} bytes/s ({} KB/s, decimal)", best / 1000);
 }
