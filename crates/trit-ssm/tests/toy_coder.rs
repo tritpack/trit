@@ -12,7 +12,7 @@ struct Stack {
     order0: Order0,
     order1: ByteToBit<Order1>,
     order2: Order2,
-    mixer: Mixer,
+    mixer: Mixer<4>,
 }
 
 impl Stack {
@@ -21,7 +21,7 @@ impl Stack {
             order0: Order0::new(),
             order1: ByteToBit::new(Order1::new()),
             order2: Order2::new(18),
-            mixer: Mixer::new(4, MIXER_CONTEXTS, DEFAULT_LEARNING_RATE),
+            mixer: Mixer::new(MIXER_CONTEXTS, DEFAULT_LEARNING_RATE),
         }
     }
 

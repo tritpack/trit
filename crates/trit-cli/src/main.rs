@@ -19,19 +19,25 @@ struct Args {
     /// Extract a .trit archive.
     #[arg(short = 'd', action = clap::ArgAction::Set, num_args = 2, value_names = ["IN.TRIT", "OUT"])]
     decompress: Option<Vec<PathBuf>>,
+
+    /// Chunks to model in parallel; 0 uses every core. Output is identical
+    /// for every value.
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    threads: usize,
 }
 
 fn main() -> ExitCode {
     let Args {
         compress,
         decompress,
+        threads,
     } = Args::parse();
     let encode = compress.is_some();
     let paths = compress.or(decompress).expect("clap requires a mode");
     let source = &paths[0];
     let destination = &paths[1];
 
-    match run(encode, source, destination) {
+    match run(encode, threads, source, destination) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!(
@@ -44,7 +50,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(encode: bool, source: &Path, destination: &Path) -> io::Result<()> {
+fn run(encode: bool, threads: usize, source: &Path, destination: &Path) -> io::Result<()> {
     let input = BufReader::new(File::open(source)?);
     let directory = destination
         .parent()
@@ -54,9 +60,14 @@ fn run(encode: bool, source: &Path, destination: &Path) -> io::Result<()> {
     {
         let mut output = BufWriter::new(temp.as_file_mut());
         if encode {
-            trit_core::compress(input, &mut output)?;
+            trit_core::compress_with_threads(
+                input,
+                &mut output,
+                trit_core::DEFAULT_CHUNK_LOG2,
+                threads,
+            )?;
         } else {
-            trit_core::decompress(input, &mut output)?;
+            trit_core::decompress_with_threads(input, &mut output, threads)?;
         }
         output.flush()?;
     }

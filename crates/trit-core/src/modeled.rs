@@ -12,7 +12,7 @@ pub(crate) struct Pipeline {
     order2: Order2,
     order1: ByteToBit<Order1>,
     matches: HashMatchModel,
-    mixer: Mixer,
+    mixer: Mixer<4>,
     probabilities: Vec<u16>,
 }
 
@@ -23,7 +23,7 @@ impl Pipeline {
             order2: Order2::new(Order2::DEFAULT_TABLE_BITS),
             order1: ByteToBit::new(Order1::new()),
             matches: HashMatchModel::new(),
-            mixer: Mixer::new(4, MIXER_CONTEXTS, DEFAULT_LEARNING_RATE),
+            mixer: Mixer::new(MIXER_CONTEXTS, DEFAULT_LEARNING_RATE),
             probabilities: Vec::new(),
         }
     }
@@ -43,11 +43,13 @@ impl Pipeline {
     ) -> Result<bool, E> {
         self.mixer
             .set_context(mixer_context(ctx.bits_seen, self.matches.match_len()));
-        self.mixer.add_prob(self.order0.p1(ctx));
-        self.mixer.add_prob(self.order2.p1(ctx));
-        self.mixer.add_prob(self.order1.p1(ctx));
-        self.mixer.add_prob(self.matches.p1(ctx));
-        let bit = code(self.mixer.mix())?;
+        let p1 = self.mixer.mix_probs([
+            self.order0.p1(ctx),
+            self.order2.p1(ctx),
+            self.order1.p1(ctx),
+            self.matches.p1(ctx),
+        ]);
+        let bit = code(p1)?;
         self.mixer.update(bit);
         self.order0.update(bit);
         self.order2.update(bit);
@@ -60,6 +62,7 @@ impl Pipeline {
         self.reset();
         let mut probabilities = std::mem::take(&mut self.probabilities);
         probabilities.clear();
+        probabilities.reserve(raw.len() * 8);
         for (byte_index, &byte) in raw.iter().enumerate() {
             for bits_seen in 0..8 {
                 let ctx = BitCtx {
@@ -78,7 +81,7 @@ impl Pipeline {
                 .unwrap();
             }
         }
-        let mut encoder = RansEncoder::new();
+        let mut encoder = RansEncoder::with_capacity(raw.len());
         for (index, &p1) in probabilities.iter().enumerate().rev() {
             BitEncoder::encode_bit(
                 &mut encoder,

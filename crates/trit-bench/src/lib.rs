@@ -1,4 +1,4 @@
-//! Single-threaded in-process codec comparison; see README.md.
+//! In-process codec comparison; see README.md.
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -10,7 +10,78 @@ pub struct Sample {
 }
 
 pub fn generated() -> Vec<Sample> {
-    fixtures(1 << 20)
+    let mut samples = fixtures(1 << 20);
+    samples.push(Sample {
+        name: "generated/multi-chunk-32m".into(),
+        data: multi_chunk(MULTI_CHUNK_LEN),
+    });
+    samples
+}
+
+/// Eight full 4 MiB chunks, so every thread of an 8-core run gets one.
+pub const MULTI_CHUNK_LEN: usize = 32 << 20;
+
+/// Seeded mixed content: 64 KiB blocks of word text, fixed-width records and
+/// random bytes, in a 6:3:1 rotation.
+pub fn multi_chunk(len: usize) -> Vec<u8> {
+    const WORDS: [&str; 24] = [
+        "the",
+        "chunk",
+        "model",
+        "predicts",
+        "every",
+        "bit",
+        "of",
+        "trit",
+        "and",
+        "rANS",
+        "codes",
+        "it",
+        "with",
+        "a",
+        "mixer",
+        "over",
+        "order",
+        "two",
+        "match",
+        "lengths",
+        "Καλημέρα",
+        "archive",
+        "stream",
+        "byte",
+    ];
+    let mut seed = 0xbb67_ae85u32;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    let mut data = Vec::with_capacity(len + 64);
+    let mut block = 0u32;
+    while data.len() < len {
+        let end = (data.len() + (64 << 10)).min(len);
+        let mut record = 0u32;
+        while data.len() < end {
+            match block % 10 {
+                0..=5 => {
+                    let r = next();
+                    data.extend_from_slice(WORDS[r as usize % WORDS.len()].as_bytes());
+                    data.push(if r >> 28 == 0 { b'\n' } else { b' ' });
+                }
+                6..=8 => {
+                    record += 1;
+                    data.extend_from_slice(&record.to_le_bytes());
+                    data.extend_from_slice(&(next() & 0x0f0f).to_le_bytes());
+                    data.extend_from_slice(b"rec\0");
+                }
+                _ => data.extend_from_slice(&next().to_le_bytes()),
+            }
+        }
+        data.truncate(end);
+        block += 1;
+    }
+    data
 }
 
 fn fixtures(size: usize) -> Vec<Sample> {
@@ -63,25 +134,32 @@ pub fn load_corpus(dir: &Path) -> io::Result<Vec<Sample>> {
 
 #[derive(Clone, Copy)]
 enum Codec {
-    Trit,
+    /// `trit` with this many threads; 1 is the sequential codec.
+    Trit(usize),
     Zstd(i32),
     Xz(u32),
 }
 impl Codec {
-    fn name(self) -> &'static str {
+    fn name(self) -> String {
         match self {
-            Self::Trit => "trit",
-            Self::Zstd(3) => "zstd -3",
-            Self::Zstd(_) => "zstd -19",
-            Self::Xz(6) => "xz -6",
-            Self::Xz(_) => "xz -9",
+            Self::Trit(1) => "trit".into(),
+            Self::Trit(threads) => format!("trit --threads {threads}"),
+            Self::Zstd(3) => "zstd -3".into(),
+            Self::Zstd(_) => "zstd -19".into(),
+            Self::Xz(6) => "xz -6".into(),
+            Self::Xz(_) => "xz -9".into(),
         }
     }
     fn compress(self, input: &[u8]) -> io::Result<Vec<u8>> {
         match self {
-            Self::Trit => {
+            Self::Trit(threads) => {
                 let mut out = Vec::new();
-                trit_core::compress(input, &mut out)?;
+                trit_core::compress_with_threads(
+                    input,
+                    &mut out,
+                    trit_core::DEFAULT_CHUNK_LOG2,
+                    threads,
+                )?;
                 Ok(out)
             }
             Self::Zstd(level) => zstd::stream::encode_all(input, level),
@@ -95,7 +173,7 @@ impl Codec {
     fn decompress(self, input: &[u8]) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
         match self {
-            Self::Trit => trit_core::decompress(input, &mut out)?,
+            Self::Trit(threads) => trit_core::decompress_with_threads(input, &mut out, threads)?,
             Self::Zstd(_) => return zstd::stream::decode_all(input),
             Self::Xz(_) => {
                 xz2::read::XzDecoder::new(input).read_to_end(&mut out)?;
@@ -167,7 +245,8 @@ impl Report {
 
 /// Warm up once, then independently median compression and decompression times.
 /// Totals sum per-file medians; MB/s uses decimal MB of original data.
-pub fn benchmark(samples: &[Sample], runs: usize) -> io::Result<Report> {
+/// `threads` above 1 adds a multi-threaded trit row set.
+pub fn benchmark(samples: &[Sample], runs: usize, threads: usize) -> io::Result<Report> {
     if runs == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -178,13 +257,14 @@ pub fn benchmark(samples: &[Sample], runs: usize) -> io::Result<Report> {
         markdown: "| File | Codec | Original bytes | Compressed bytes | Ratio (compressed/original) | Compress MB/s | Decompress MB/s |\n| --- | --- | ---: | ---: | ---: | ---: | ---: |\n".into(),
         csv: "file,codec,original_bytes,compressed_bytes,ratio_compressed_over_original,compress_MB_s,decompress_MB_s\n".into(),
     };
-    for codec in [
-        Codec::Trit,
+    let threaded = (threads > 1).then_some(Codec::Trit(threads));
+    let codecs = [Codec::Trit(1)].into_iter().chain(threaded).chain([
         Codec::Zstd(3),
         Codec::Zstd(19),
         Codec::Xz(6),
         Codec::Xz(9),
-    ] {
+    ]);
+    for codec in codecs {
         let (mut raw, mut packed, mut enc_total, mut dec_total) =
             (0, 0, Duration::ZERO, Duration::ZERO);
         for sample in samples {
@@ -207,7 +287,7 @@ pub fn benchmark(samples: &[Sample], runs: usize) -> io::Result<Report> {
             let times = (median(&mut enc), median(&mut dec));
             report.row(
                 &sample.name,
-                codec.name(),
+                &codec.name(),
                 (sample.data.len(), warm.len()),
                 times,
             );
@@ -216,7 +296,12 @@ pub fn benchmark(samples: &[Sample], runs: usize) -> io::Result<Report> {
             enc_total += times.0;
             dec_total += times.1;
         }
-        report.row("TOTAL", codec.name(), (raw, packed), (enc_total, dec_total));
+        report.row(
+            "TOTAL",
+            &codec.name(),
+            (raw, packed),
+            (enc_total, dec_total),
+        );
     }
     Ok(report)
 }
@@ -226,19 +311,32 @@ mod tests {
     use super::*;
     #[test]
     fn generated_round_trips_and_reports() {
-        let report = benchmark(&fixtures(4096), 1).unwrap();
+        let report = benchmark(&fixtures(4096), 1, 1).unwrap();
         assert_eq!(report.markdown.lines().count(), 37);
         assert_eq!(report.csv.lines().count(), 36);
         assert_eq!(report.markdown.matches("| TOTAL |").count(), 5);
         assert_eq!(report.markdown.matches("| N/A |").count(), 5);
+        let report = benchmark(&fixtures(4096), 1, 3).unwrap();
+        assert_eq!(report.markdown.matches("| TOTAL |").count(), 6);
+        assert_eq!(report.markdown.matches("| trit --threads 3 |").count(), 7);
         assert!(report.csv.contains("ratio_compressed_over_original"));
     }
     #[test]
+    fn multi_chunk_sample_is_seeded_and_spans_chunks() {
+        let data = multi_chunk(MULTI_CHUNK_LEN);
+        assert_eq!(data.len(), 8 << trit_core::DEFAULT_CHUNK_LOG2);
+        assert_eq!(multi_chunk(1 << 20), data[..1 << 20]);
+        let mut archive = Vec::new();
+        trit_core::compress(&data[..1 << 20], &mut archive).unwrap();
+        assert!(archive.len() < data.len() / 8 / 2);
+    }
+
+    #[test]
     fn empty_and_errors() {
-        assert_eq!(benchmark(&[], 1).unwrap().markdown.lines().count(), 7);
-        assert!(benchmark(&[], 0).is_err());
+        assert_eq!(benchmark(&[], 1, 1).unwrap().markdown.lines().count(), 7);
+        assert!(benchmark(&[], 0, 1).is_err());
         assert!(verify(b"a", b"b").is_err());
-        for codec in [Codec::Trit, Codec::Zstd(3), Codec::Xz(6)] {
+        for codec in [Codec::Trit(1), Codec::Trit(2), Codec::Zstd(3), Codec::Xz(6)] {
             assert!(codec.decompress(b"invalid").is_err());
         }
     }

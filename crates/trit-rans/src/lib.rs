@@ -49,8 +49,27 @@ fn encode_renorm(mut state: u32, freq: u32, bytes: &mut Vec<u8>) -> u32 {
     state
 }
 
+/// `ceil(2^64 / f)` for `2 <= f < TOTAL`, so `(state * RECIPROCALS[f]) >> 64`
+/// is exactly `state / f` for every `u32` state (Lemire, Kaser and Kurz,
+/// "Faster Remainder by Direct Computation", 2019).
+static RECIPROCALS: [u64; TOTAL as usize] = {
+    let mut table = [0; TOTAL as usize];
+    let mut f = 2;
+    while f < TOTAL as usize {
+        table[f] = u64::MAX / f as u64 + 1;
+        f += 1;
+    }
+    table
+};
+
 fn encode_put(state: u32, start: u32, freq: u32) -> u32 {
-    ((state / freq) << PROB_BITS) + state % freq + start
+    let quotient = if freq == 1 {
+        state
+    } else {
+        let reciprocal = RECIPROCALS[(freq & (TOTAL - 1)) as usize];
+        ((u128::from(reciprocal) * u128::from(state)) >> 64) as u32
+    };
+    (quotient << PROB_BITS) + (state - quotient * freq) + start
 }
 
 fn decode_get(state: u32) -> u32 {
@@ -84,9 +103,14 @@ impl Default for RansEncoder {
 
 impl RansEncoder {
     pub fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    /// Reserves room for `bytes` of output, including the 4-byte state.
+    pub fn with_capacity(bytes: usize) -> Self {
         Self {
             state: LOWER,
-            bytes: Vec::new(),
+            bytes: Vec::with_capacity(bytes),
         }
     }
 
@@ -183,6 +207,33 @@ pub trait BitDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reciprocal_put_matches_division() {
+        let mut seed = 0x9e37_79b9u32;
+        for freq in 1..TOTAL {
+            let max = ((LOWER >> PROB_BITS) << 8) * freq;
+            for state in [0, 1, freq - 1, freq, freq + 1, max - 1, max / 2, u32::MAX]
+                .into_iter()
+                .chain((0..64).map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed % max
+                }))
+            {
+                let expected = u64::from(state / freq) << PROB_BITS;
+                let expected = expected + u64::from(state % freq) + 7;
+                if expected <= u64::from(u32::MAX) {
+                    assert_eq!(
+                        u64::from(encode_put(state, 7, freq)),
+                        expected,
+                        "{state} / {freq}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn empty_round_trip() {

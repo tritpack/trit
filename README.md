@@ -13,6 +13,9 @@ cmp input.bin restored.bin
 ```
 
 Both commands take file paths and refuse to overwrite existing destinations.
+`--threads N` models up to N independent 4 MiB chunks in parallel (0 uses every
+core; default 1). Archives are byte-identical for every thread count, and each
+thread holds its own model state.
 Decoding verifies every chunk and the complete output before publishing the
 file. Exit codes are 0 for success, 1 for I/O or format errors, and 2 for
 invalid arguments.

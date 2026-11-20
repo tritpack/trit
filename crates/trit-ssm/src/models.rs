@@ -46,21 +46,26 @@ impl BytePredictor for Order1 {
     }
 
     fn predict(&mut self) -> &Dist256 {
-        let ctx = usize::from(self.prev) * 256;
-        let counts = &self.counts[ctx..ctx + 256];
-        let total = u64::from(self.totals[usize::from(self.prev)]);
-        // Every byte gets 1, and the remaining 65280 are shared by count.
-        let spare = 65536 - 256;
-        let mut sum = 0u32;
-        let mut best = 0;
-        for (sym, &c) in counts.iter().enumerate() {
-            let f = 1 + (u64::from(c) * spare / total) as u32;
-            self.dist[sym] = f as u16;
-            sum += f;
-            if c > counts[best] {
-                best = sym;
-            }
+        let ctx = usize::from(self.prev);
+        let counts: &[u16; 256] = self.counts[ctx * 256..ctx * 256 + 256].try_into().unwrap();
+        let total = self.totals[ctx];
+        // Every byte gets 1, and the remaining 65280 are shared by count:
+        // `f = 1 + c * SPARE / total`. With `m = ceil(2^34 * SPARE / total)`,
+        // `(c * m) >> 34` overshoots `c * SPARE / total` by less than
+        // `c / 2^34 <= 2^-18`, while a non-integer quotient is at least
+        // `1 / total >= 2^-16` below the next integer, so the floor is exact.
+        // `c * m < 2^16 * 2^42` fits in a u64 and the loop vectorizes.
+        const SPARE: u64 = 65536 - 256;
+        const SHIFT: u32 = 34;
+        let total = u64::from(total);
+        let m = (SPARE << SHIFT).div_ceil(total);
+        for (slot, &c) in self.dist.iter_mut().zip(counts) {
+            *slot = 1 + ((u64::from(c) * m) >> SHIFT) as u16;
         }
+        let sum: u32 = self.dist.iter().map(|&f| u32::from(f)).sum();
+        // The first byte with the largest count, as one vectorizable max.
+        let key = |(sym, &c): (usize, &u16)| u32::from(c) << 8 | (255 - sym as u32);
+        let best = 255 - (counts.iter().enumerate().map(key).max().unwrap() & 255) as usize;
         self.dist[best] += (65536 - sum) as u16;
         &self.dist
     }
@@ -270,6 +275,31 @@ mod tests {
         let d = m.predict();
         assert!(is_valid_dist(d));
         assert!(d[7] > 60_000);
+    }
+
+    #[test]
+    fn order1_matches_exact_division() {
+        let mut m = Order1::new();
+        for i in 0..300_000u32 {
+            let b = (i.wrapping_mul(2_654_435_761) >> 27) as u8;
+            m.update(if i % 7 == 0 { 0 } else { b });
+            if i % 101 == 0 {
+                let prev = usize::from(m.prev);
+                let counts = &m.counts[prev * 256..prev * 256 + 256];
+                let total = u64::from(m.totals[prev]);
+                let mut expected = [0u16; 256];
+                let mut best = 0;
+                for (sym, &c) in counts.iter().enumerate() {
+                    expected[sym] = (1 + u64::from(c) * 65280 / total) as u16;
+                    if c > counts[best] {
+                        best = sym;
+                    }
+                }
+                let sum: u32 = expected.iter().map(|&f| u32::from(f)).sum();
+                expected[best] += (65536 - sum) as u16;
+                assert_eq!(m.predict(), &expected, "step {i}");
+            }
+        }
     }
 
     #[test]
