@@ -13,7 +13,6 @@ pub(crate) struct Pipeline<P> {
     byte: ByteToBit<P>,
     matches: HashMatchModel,
     mixer: Mixer<4>,
-    probabilities: Vec<u16>,
 }
 
 impl<P: BytePredictor> Pipeline<P> {
@@ -24,7 +23,6 @@ impl<P: BytePredictor> Pipeline<P> {
             byte: ByteToBit::new(predictor),
             matches: HashMatchModel::new(),
             mixer: Mixer::new(MIXER_CONTEXTS, DEFAULT_LEARNING_RATE),
-            probabilities: Vec::new(),
         }
     }
 
@@ -58,9 +56,8 @@ impl<P: BytePredictor> Pipeline<P> {
         Ok(bit)
     }
 
-    pub(crate) fn encode(&mut self, raw: &[u8]) -> Vec<u8> {
+    pub(crate) fn encode(&mut self, raw: &[u8], probabilities: &mut Vec<u16>) -> Vec<u8> {
         self.reset();
-        let mut probabilities = std::mem::take(&mut self.probabilities);
         probabilities.clear();
         probabilities.reserve(raw.len() * 8);
         for (byte_index, &byte) in raw.iter().enumerate() {
@@ -90,7 +87,6 @@ impl<P: BytePredictor> Pipeline<P> {
             )
             .unwrap();
         }
-        self.probabilities = probabilities;
         encoder.finish()
     }
 

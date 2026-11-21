@@ -23,9 +23,11 @@ invalid arguments.
 
 Use `--weights byte.tssm` on both commands to try the ternary SSM codec
 and decode its archives. A v1.2 archive stores the weights' SHA-256, not the
-weights themselves; decoding SSM chunks requires the same file. If no SSM
-chunk is smaller than stored, compression still emits v1.1 and the archive
-can be decoded without weights. See [the training toolkit](tools/tssm-train).
+weights themselves; decoding SSM chunks requires the same file. Each chunk
+uses the smallest payload among stored, baseline and SSM, preferring the
+lower mode number on ties. If no chunk selects SSM, the archive is identical
+to a run without weights and needs no weights to decode. See
+[the training toolkit](tools/tssm-train).
 
 See [the v1 format](FORMAT.md). Run `cargo test --locked --workspace`
 for round trips, golden archive hashes, and corruption tests. CI runs the
