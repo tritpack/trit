@@ -54,10 +54,12 @@ requires a 1.2 header with the SSM flag and model ID 1, and weights matching the
 full header hash. Missing or mismatched weights are invalid data; the reader
 reports the expected hash. Modes 0 and 1 use the same rules as in 1.1.
 
-Without weights, the writer tries only mode 1, falling back to mode 0. With
-weights, it tries only mode 2, falling back to mode 0. If no mode-2 chunk is
-smaller than stored (including empty input), the writer emits a 1.1 header
-with zero flags, model ID and weights hash. Such archives need no weights.
+Without weights, the writer tries mode 1 and falls back to mode 0. With
+weights, it tries modes 1 and 2 and chooses the smallest of the two modeled
+payloads and the raw bytes for each chunk. Ties prefer the lower mode number.
+A v1.2 archive may therefore mix all three modes. If no chunk selects mode 2
+(including empty input), the writer emits the same v1.1 archive as a run
+without weights.
 
 ## Trailer (41 bytes)
 

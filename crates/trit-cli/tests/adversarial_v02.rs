@@ -7,6 +7,9 @@ use trit_core::{DEFAULT_CHUNK_LOG2, SsmWeights, compress_with_chunk_log2, compre
 #[path = "../../../tests/fixtures/v02.rs"]
 mod fixtures;
 
+const SMOKE: &[u8] = include_bytes!("../../trit-bench/data/cpu-smoke.tssm");
+const SSM_WINNER: &[u8] = b"# .trit format, version 1.2\n\nAll framing integers are unsigned a";
+
 fn assert_failure(result: Output, expected: &str, output: &Path) {
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(1), "{stderr}");
@@ -55,16 +58,16 @@ fn v12_header_and_weights_hash_are_enforced() {
     let dir = tempdir().unwrap();
     let weights_path = dir.path().join("weights.tssm");
     let wrong_path = dir.path().join("wrong.tssm");
-    fs::write(&weights_path, fixtures::TINY).unwrap();
-    let wrong_bytes = include_bytes!("../../trit-bench/data/cpu-smoke.tssm");
+    fs::write(&weights_path, SMOKE).unwrap();
+    let wrong_bytes = fixtures::TINY;
     fs::write(&wrong_path, wrong_bytes).unwrap();
-    let weights = SsmWeights::parse(fixtures::TINY).unwrap();
+    let weights = SsmWeights::parse(SMOKE).unwrap();
     assert_ne!(
         weights.weights_hash(),
         SsmWeights::parse(wrong_bytes).unwrap().weights_hash()
     );
     let mut valid = Vec::new();
-    compress_with_weights(b"abcd".repeat(128).as_slice(), &mut valid, 9, 1, &weights).unwrap();
+    compress_with_weights(SSM_WINNER, &mut valid, 6, 1, &weights).unwrap();
     assert_eq!(valid[5], 2);
     assert_eq!(valid[50], 2);
     let archive = dir.path().join("archive.trit");
@@ -124,20 +127,22 @@ fn first_frame_end(archive: &[u8]) -> usize {
 fn mixed_baseline_and_ssm_chunks_are_allowed() {
     let dir = tempdir().unwrap();
     let weights_path = dir.path().join("weights.tssm");
-    fs::write(&weights_path, fixtures::TINY).unwrap();
-    let weights = SsmWeights::parse(fixtures::TINY).unwrap();
-    let raw = b"abcd".repeat(128);
+    fs::write(&weights_path, SMOKE).unwrap();
+    let weights = SsmWeights::parse(SMOKE).unwrap();
+    let mut raw = b"abcd".repeat(16);
+    raw.extend_from_slice(SSM_WINNER);
     let mut baseline = Vec::new();
     let mut ssm = Vec::new();
-    compress_with_chunk_log2(raw.as_slice(), &mut baseline, 8).unwrap();
-    compress_with_weights(raw.as_slice(), &mut ssm, 8, 1, &weights).unwrap();
+    compress_with_chunk_log2(raw.as_slice(), &mut baseline, 6).unwrap();
+    compress_with_weights(raw.as_slice(), &mut ssm, 6, 1, &weights).unwrap();
     assert_eq!(baseline[50], 1);
-    assert_eq!(ssm[50], 2);
+    assert_eq!(ssm[50], 1);
     let mut mixed = ssm[..46].to_vec();
     mixed.extend_from_slice(&baseline[46..first_frame_end(&baseline)]);
     mixed.extend_from_slice(&ssm[first_frame_end(&ssm)..]);
     assert_eq!(mixed[50], 1);
     assert_eq!(mixed[first_frame_end(&mixed) + 4], 2);
+    assert_eq!(mixed, ssm);
     let archive = dir.path().join("mixed.trit");
     fs::write(&archive, mixed).unwrap();
     for threads in ["1", "4", "8"] {
@@ -159,9 +164,10 @@ fn mode_2_multi_chunk_thread_determinism_and_round_trip() {
     let started = Instant::now();
     let dir = tempdir().unwrap();
     let weights = dir.path().join("weights.tssm");
-    fs::write(&weights, fixtures::TINY).unwrap();
+    fs::write(&weights, SMOKE).unwrap();
     let source = dir.path().join("source");
-    let raw = vec![0; (1 << DEFAULT_CHUNK_LOG2) + 4096];
+    let mut raw = vec![0; 1 << DEFAULT_CHUNK_LOG2];
+    raw.extend_from_slice(SSM_WINNER);
     fs::write(&source, &raw).unwrap();
     std::thread::scope(|scope| {
         for threads in ["1", "4", "8"] {
@@ -193,13 +199,16 @@ fn mode_2_multi_chunk_thread_determinism_and_round_trip() {
     });
     let expected = fs::read(dir.path().join("1.trit")).unwrap();
     assert_eq!(expected[5], 2);
-    assert_eq!(expected[50], 2);
+    assert_eq!(expected[50], 1);
     assert_eq!(
         &expected[46..50],
         &(1u32 << DEFAULT_CHUNK_LOG2).to_be_bytes()
     );
     let second = first_frame_end(&expected);
-    assert_eq!(&expected[second..second + 4], &4096u32.to_be_bytes());
+    assert_eq!(
+        &expected[second..second + 4],
+        &(SSM_WINNER.len() as u32).to_be_bytes()
+    );
     assert_eq!(expected[second + 4], 2);
     for threads in ["4", "8"] {
         assert_eq!(

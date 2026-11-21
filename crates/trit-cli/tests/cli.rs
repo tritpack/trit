@@ -73,9 +73,9 @@ fn external_weights_round_trip_and_errors_leave_no_partial_file() {
     let output = dir.path().join("output");
     let weights = dir.path().join("model.tssm");
     let wrong = dir.path().join("wrong.tssm");
-    let raw = b"the same byte sequence over and over\n".repeat(32);
+    let raw: &[u8] = b"# .trit format, version 1.2\n\nAll framing integers are unsigned a";
     let valid = include_bytes!("../../trit-bench/data/cpu-smoke.tssm");
-    fs::write(&source, &raw).unwrap();
+    fs::write(&source, raw).unwrap();
     fs::write(&weights, valid).unwrap();
     fs::write(
         &wrong,

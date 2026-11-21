@@ -13,6 +13,7 @@ mod fixtures;
 const TINY: &[u8] = include_bytes!("../../trit-ssm/tests/data/tiny.tssm");
 const SMOKE: &[u8] = include_bytes!("../../trit-bench/data/cpu-smoke.tssm");
 const HEADER_LEN: usize = 46;
+const SSM_WINNER: &[u8] = b"# .trit format, version 1.2\n\nAll framing integers are unsigned a";
 
 fn encode(raw: &[u8], chunk_log2: u8, threads: usize, weights: &SsmWeights) -> Vec<u8> {
     let mut archive = Vec::new();
@@ -43,52 +44,64 @@ fn modes(mut frames: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn seeded_weights_match_golden_mode_2_archives() {
+fn weighted_archives_match_goldens() {
     let weights = SsmWeights::parse(TINY).unwrap();
+    let smoke = SsmWeights::parse(SMOKE).unwrap();
     let [(_, empty), _, (_, random), _, (_, repeat), (_, text)] = fixtures::samples();
-    for (name, raw, mode, hash) in [
+    for (name, raw, weights, mode, hash) in [
         (
             "empty",
             empty,
+            &weights,
             None,
             "10b57b0b10ab4504fad9655307aa8b4fb9e630a3ca64bb6130d41359d671d227",
         ),
         (
             "random",
             random[..256].to_vec(),
+            &weights,
             Some(0),
             "afdaa887f210da63580bc6866511d984203553c23a48d085cc18ccc1babbe2c0",
         ),
         (
             "repeat",
             repeat[..512].to_vec(),
-            Some(2),
-            "acce160ee7f39024b77ed8315a99f6ebfbbd01bda7cd4e60788ca6af8ac9d821",
+            &weights,
+            Some(1),
+            "da085836cefcc18d271ee13b412f207314662b0737048610f14a517be0a55c03",
         ),
         (
             "text",
             text[..text.len() / 8].to_vec(),
+            &weights,
+            Some(1),
+            "d1d0382e4a1c2a89a8061b9c138f8245e3f162edb3aac7b497540eb160984cbf",
+        ),
+        (
+            "ssm winner",
+            SSM_WINNER.to_vec(),
+            &smoke,
             Some(2),
-            "9d09a43e6285f22c05a2619b7435b8026e51c0f681bc28c6fc57feef1e237f90",
+            "3ce0c3a5c0a90ce32a01205740436199f2495d094e752f107df991676e404164",
         ),
     ] {
-        let archive = encode(&raw, DEFAULT_CHUNK_LOG2, 1, &weights);
+        let archive = encode(&raw, DEFAULT_CHUNK_LOG2, 1, weights);
         let uses_ssm = mode == Some(2);
         assert_header(
             &archive,
             if uses_ssm { 2 } else { 1 },
-            uses_ssm.then_some(&weights),
+            uses_ssm.then_some(weights),
         );
         assert_eq!(modes(&archive[HEADER_LEN..]), mode.as_slice(), "{name}");
         assert_eq!(format!("{:x}", Sha256::digest(&archive)), hash, "{name}");
         for threads in [0, 1, 2, 3, 8] {
             assert_eq!(
                 archive,
-                encode(&raw, DEFAULT_CHUNK_LOG2, threads, &weights),
+                encode(&raw, DEFAULT_CHUNK_LOG2, threads, weights),
                 "{name}"
             );
             let mut output = Vec::new();
-            decompress_with_weights(archive.as_slice(), &mut output, threads, Some(&weights))
+            decompress_with_weights(archive.as_slice(), &mut output, threads, Some(weights))
                 .unwrap();
             assert_eq!(output, raw, "{name}");
         }
@@ -104,23 +117,17 @@ fn seeded_weights_match_golden_mode_2_archives() {
 }
 
 #[test]
-fn stored_prefix_and_ssm_frames_are_thread_count_independent() {
-    let weights = SsmWeights::parse(TINY).unwrap();
-    let mut raw = fixtures::seeded_bytes(512);
-    raw.extend(b"abcd".repeat(256));
-    raw.extend(
-        "trit: bit-exact round trips. Καλημέρα!\n"
-            .repeat(20)
-            .bytes(),
-    );
-    raw.extend(fixtures::seeded_bytes(256));
-    let archive = encode(&raw, 8, 1, &weights);
-    let modes = modes(&archive[HEADER_LEN..]);
-    assert_eq!(&modes[..2], &[0, 0]);
-    assert_eq!(&modes[2..6], &[2; 4]);
-    assert_eq!(modes.last(), Some(&0));
+fn stored_baseline_and_ssm_frames_are_thread_count_independent() {
+    let weights = SsmWeights::parse(SMOKE).unwrap();
+    let mut raw = vec![0; 64];
+    raw.extend(fixtures::seeded_bytes(64));
+    raw.extend(SSM_WINNER);
+    raw.extend(fixtures::seeded_bytes(64));
+    let archive = encode(&raw, 6, 1, &weights);
+    assert_header(&archive, 2, Some(&weights));
+    assert_eq!(modes(&archive[HEADER_LEN..]), &[1, 0, 2, 0]);
     for threads in [0, 1, 2, 3, 8] {
-        assert_eq!(archive, encode(&raw, 8, threads, &weights), "{threads}");
+        assert_eq!(archive, encode(&raw, 6, threads, &weights), "{threads}");
         let mut output = Vec::new();
         decompress_with_weights(archive.as_slice(), &mut output, threads, Some(&weights)).unwrap();
         assert_eq!(output, raw, "{threads}");
@@ -128,11 +135,22 @@ fn stored_prefix_and_ssm_frames_are_thread_count_independent() {
 }
 
 #[test]
+fn baseline_wins_ties_with_ssm() {
+    let weights = SsmWeights::parse(SMOKE).unwrap();
+    let raw = b"orical 1.0\nwriters emitted only stored chunks. Writers emit 1.1 ";
+    let mut baseline = Vec::new();
+    compress_with_threads(raw.as_slice(), &mut baseline, 6, 1).unwrap();
+    assert_eq!(baseline.len(), 148);
+    assert_eq!(modes(&baseline[HEADER_LEN..]), &[1]);
+    assert_eq!(encode(raw, 6, 1, &weights), baseline);
+}
+
+#[test]
 fn mode_2_requires_matching_weights_flag_and_model() {
-    let weights = SsmWeights::parse(TINY).unwrap();
-    let wrong = SsmWeights::parse(SMOKE).unwrap();
-    let archive = encode(&b"abcd".repeat(128), 9, 1, &weights);
-    let hash = format!("{:x}", Sha256::digest(TINY));
+    let weights = SsmWeights::parse(SMOKE).unwrap();
+    let wrong = SsmWeights::parse(TINY).unwrap();
+    let archive = encode(SSM_WINNER, 6, 1, &weights);
+    let hash = format!("{:x}", Sha256::digest(SMOKE));
     let assert_error = |archive: &[u8], weights, reason: &str| {
         let error = decompress_with_weights(archive, io::sink(), 2, weights).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);

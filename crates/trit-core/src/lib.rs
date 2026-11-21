@@ -57,9 +57,9 @@ pub fn compress_with_threads(
     compress_inner(input, output, chunk_log2, threads, None)
 }
 
-/// Tries the SSM predictor for every chunk, keeping stored bytes if smaller or
-/// equal in size. The archive references the external weights only if an SSM
-/// chunk is emitted.
+/// Tries both baseline and SSM modeling for every chunk. The smallest payload
+/// wins, preferring stored, then baseline, then SSM on ties. The archive
+/// references the external weights only if an SSM chunk is emitted.
 pub fn compress_with_weights(
     input: impl Read,
     output: impl Write,
@@ -110,17 +110,10 @@ fn compress_inner(
         }
 
         workers.run(&mut jobs[..batch], |lane, job| {
-            job.modeled = match weights {
-                Some(weights) => lane.ssm(weights).encode(&job.raw),
-                None => lane.baseline().encode(&job.raw),
-            };
+            (job.mode, job.encoded) = lane.encode(&job.raw, weights);
         });
 
-        if !header_written
-            && jobs[..batch]
-                .iter()
-                .any(|job| job.modeled.len() < job.raw.len())
-        {
+        if !header_written && jobs[..batch].iter().any(|job| job.mode == SSM_MODELED) {
             write_header(&mut output, chunk_log2, weights)?;
             flush_pending(&mut output, pending.take())?;
             header_written = true;
@@ -132,24 +125,19 @@ fn compress_inner(
             total_len = add_length(total_len, len)?;
             sha.update(payload);
 
-            let (mode, encoded) = if job.modeled.len() < len {
-                let mode = if weights.is_some() {
-                    SSM_MODELED
-                } else {
-                    MODELED
-                };
-                (mode, job.modeled.as_slice())
+            let encoded = if job.mode == STORED {
+                payload
             } else {
-                (STORED, payload)
+                &job.encoded
             };
 
             let len_bytes = (len as u32).to_be_bytes();
             let mut frame = [0; 4 + FRAME_FIELDS_LEN];
             frame[..4].copy_from_slice(&len_bytes);
-            frame[4] = mode;
+            frame[4] = job.mode;
             frame[5..9].copy_from_slice(&(encoded.len() as u32).to_be_bytes());
             frame[9..13].copy_from_slice(&crc32c(payload).to_be_bytes());
-            // A stored prefix may be arbitrarily long. Spool it until the
+            // A non-SSM prefix may be arbitrarily long. Spool it until the
             // header version is known instead of holding it all in memory.
             let writer: &mut dyn Write = if header_written {
                 &mut output
@@ -293,7 +281,8 @@ pub fn decompress_with_weights(
 #[derive(Default)]
 struct EncodeJob {
     raw: Vec<u8>,
-    modeled: Vec<u8>,
+    mode: u8,
+    encoded: Vec<u8>,
 }
 
 struct DecodeJob {
@@ -370,8 +359,8 @@ fn read_frame(
     Ok(true)
 }
 
-/// One model pipeline per thread, created on first use and reused across
-/// chunks. A single thread runs jobs inline without a pool.
+/// Model pipelines are created on first use and reused across chunks.
+/// A single thread runs jobs inline without a pool.
 struct Workers {
     pool: Option<rayon::ThreadPool>,
     width: usize,
@@ -382,9 +371,29 @@ struct Workers {
 struct Lane {
     baseline: Option<modeled::Pipeline<Order1>>,
     ssm: Option<modeled::Pipeline<TernarySsm>>,
+    probabilities: Vec<u16>,
 }
 
 impl Lane {
+    fn encode(&mut self, raw: &[u8], weights: Option<&SsmWeights>) -> (u8, Vec<u8>) {
+        let mut probabilities = std::mem::take(&mut self.probabilities);
+        let baseline = self.baseline().encode(raw, &mut probabilities);
+        let mut best = (STORED, Vec::new());
+        let mut best_len = raw.len();
+        if baseline.len() < best_len {
+            best_len = baseline.len();
+            best = (MODELED, baseline);
+        }
+        if let Some(weights) = weights {
+            let ssm = self.ssm(weights).encode(raw, &mut probabilities);
+            if ssm.len() < best_len {
+                best = (SSM_MODELED, ssm);
+            }
+        }
+        self.probabilities = probabilities;
+        best
+    }
+
     fn baseline(&mut self) -> &mut modeled::Pipeline<Order1> {
         self.baseline
             .get_or_insert_with(|| modeled::Pipeline::new(Order1::new()))
