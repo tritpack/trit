@@ -1,4 +1,5 @@
 """Execute the actual notebook cells offline, including train/export/eval/resume."""
+import ast
 import hashlib
 import io
 import json
@@ -25,6 +26,20 @@ def archive(files):
             info.size = len(content)
             tar.addfile(info, io.BytesIO(content))
     return buffer.getvalue()
+
+
+def test_colab_epoch_defaults():
+    notebook = json.loads(NOTEBOOK.read_text())
+    setup = ''.join(next(cell['source'] for cell in notebook['cells'] if cell['cell_type'] == 'code'))
+    defaults = {node.targets[0].id: ast.literal_eval(node.value.args[1])
+                for node in ast.parse(setup).body if isinstance(node, ast.Assign)
+                and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute)
+                and isinstance(node.value.func.value, ast.Name) and node.value.func.value.id == 'options'
+                and node.targets[0].id in ('RUN_NAME', 'TOTAL_STEPS', 'EVAL_EVERY', 'SEQ_LEN', 'BATCH_SIZE')}
+    assert defaults == dict(RUN_NAME='t4-fp32-b8', TOTAL_STEPS=11507, EVAL_EVERY=500,
+                            SEQ_LEN=1024, BATCH_SIZE=8)
+    epochs = defaults['TOTAL_STEPS'] * defaults['BATCH_SIZE'] * defaults['SEQ_LEN'] / 47130208
+    assert 2 <= epochs < 2.001
 
 
 def test_colab_cpu_flow(tmp_path, monkeypatch):
@@ -67,7 +82,7 @@ def test_colab_cpu_flow(tmp_path, monkeypatch):
         return pinned_revision + '\n'
 
     monkeypatch.setattr(subprocess, 'check_output', git_revision)
-    options = dict(root=str(tmp_path), repo=str(REPO), run_name='smoke', total_steps=1,
+    options = dict(root=str(tmp_path), repo=str(REPO), run_name='t4-fp32-v1', total_steps=1,
                    eval_every=1, seq_len=16, batch_size=1, eval_bytes=16, device='cpu', tiny_data=True)
     namespace = {'TSSM_OPTIONS': options, 'TSSM_SOURCES': manifest}
     for cell in cells:
@@ -84,6 +99,8 @@ def test_colab_cpu_flow(tmp_path, monkeypatch):
     assert len(mounted) == 2
     metrics = [json.loads(line) for line in (run_dir/'metrics.jsonl').read_text().splitlines()]
     assert [m['step'] for m in metrics] == [1, 2]
+    assert [m['train_bytes_seen'] for m in metrics] == [16, 32]
+    assert [m['epochs_covered'] for m in metrics] == [16/namespace['cut'], 32/namespace['cut']]
     assert all(0 < m['exact_integer_bpb'] < 100 for m in metrics)
     weights = (run_dir/'final.tssm').read_bytes()
     assert len(weights) == 77268
