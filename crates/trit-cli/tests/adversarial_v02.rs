@@ -161,7 +161,17 @@ fn mode_2_multi_chunk_thread_determinism_and_round_trip() {
     let weights = dir.path().join("weights.tssm");
     fs::write(&weights, fixtures::TINY).unwrap();
     let source = dir.path().join("source");
-    let raw = vec![0; (1 << DEFAULT_CHUNK_LOG2) + 1];
+    let mut seed = 0x6a09_e667u32;
+    let mut raw: Vec<u8> = (0..1 << DEFAULT_CHUNK_LOG2)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        })
+        .collect();
+    // A stored prefix keeps decoding cheap; the compressible tail exercises mode 2.
+    raw.extend_from_slice(&[0; 256]);
     fs::write(&source, &raw).unwrap();
     std::thread::scope(|scope| {
         for threads in ["1", "4", "8"] {
@@ -193,13 +203,14 @@ fn mode_2_multi_chunk_thread_determinism_and_round_trip() {
     });
     let expected = fs::read(dir.path().join("1.trit")).unwrap();
     assert_eq!(expected[5], 2);
-    assert_eq!(expected[50], 2);
+    assert_eq!(expected[50], 0);
     assert_eq!(
         &expected[46..50],
         &(1u32 << DEFAULT_CHUNK_LOG2).to_be_bytes()
     );
     let second = first_frame_end(&expected);
-    assert_eq!(&expected[second..second + 4], &1u32.to_be_bytes());
+    assert_eq!(&expected[second..second + 4], &256u32.to_be_bytes());
+    assert_eq!(expected[second + 4], 2);
     for threads in ["4", "8"] {
         assert_eq!(
             fs::read(dir.path().join(format!("{threads}.trit"))).unwrap(),
