@@ -88,6 +88,18 @@ def test_colab_cpu_flow(tmp_path, monkeypatch):
     bad_source = dict(manifest[0], sha256='0'*64)
     with pytest.raises(ValueError, match='verification failed'):
         namespace['download'](bad_source)
+    accepted_manifest = (run_dir/'sources.json').read_bytes()
+    changed_html = downloads['manual.html'][1] + b'changed source'
+    downloads['changed.html'] = ('html', changed_html)
+    namespace['TSSM_SOURCES'] = [source if source['kind'] != 'html' else dict(
+        name='changed.html', kind='html', size=len(changed_html),
+        sha256=hashlib.sha256(changed_html).hexdigest(), url='https://offline.invalid/changed.html')
+        for source in manifest]
+    exec(compile(cells[1], str(NOTEBOOK), 'exec'), namespace)
+    with pytest.raises(ValueError, match='Run settings changed'):
+        exec(compile(cells[2], str(NOTEBOOK), 'exec'), namespace)
+    assert (run_dir/'sources.json').read_bytes() == accepted_manifest
+    namespace['TSSM_SOURCES'] = manifest
     options['seq_len'] = 32
     for cell in cells[:2]:
         exec(compile(cell, str(NOTEBOOK), 'exec'), namespace)
