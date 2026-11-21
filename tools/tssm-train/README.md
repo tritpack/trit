@@ -13,6 +13,22 @@ pytest -q tools/tssm-train/tests
 
 ## GPU training
 
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/tritpack/trit/blob/main/tools/tssm-train/train_colab.ipynb)
+
+For a ready-to-run free-T4 recipe, open **[train_colab.ipynb](train_colab.ipynb)**,
+select a GPU runtime and run all cells. It trains the default D=64/L=2 model in
+**fp32 only** (no bf16), downloads a SHA-256-pinned ~52 MB prose/code/HTML mix,
+checks it against quarantined Canterbury standard/large fingerprints, and holds
+out 10% for validation. The source manifest is in the notebook and saved to Drive.
+Every interval logs all ternary zero ratios, exports `.tssm`, and reports both
+float-QAT and exact-integer bpb on the same held-out probe.
+
+Checkpoints and exports live in `MyDrive/trit-tssm/<RUN_NAME>`. Rerun with the same
+run name to resume the latest complete step-numbered checkpoint; increase
+`TOTAL_STEPS` to continue. Data/config changes require a new run name. The final
+`final.tssm` and `final.tssm.sha256` are saved to Drive. No GPU/Drive credentials
+or training outputs are stored in the notebook.
+
 ```sh
 python tools/tssm-train/train.py 'corpus/**/*.txt' --device cuda \
   --seq-len 1024 --batch-size 8 --steps 10000 --bf16 --checkpoint byte.pt
