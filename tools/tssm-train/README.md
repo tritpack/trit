@@ -23,11 +23,20 @@ out 10% for validation. The source manifest is in the notebook and saved to Driv
 Every interval logs all ternary zero ratios, exports `.tssm`, and reports both
 float-QAT and exact-integer bpb on the same held-out probe.
 
+Colab defaults are batch size **8**, sequence length **1024**, **11,507** total
+steps, and evaluation every **500** steps. This samples about **2 byte-epochs**
+over the 47,130,208-byte training split. Windows are sampled randomly with
+replacement, not traversed sequentially; `epochs_covered` reports bytes seen /
+train bytes, including resumed steps. Batch 16 can be tried under a new run name
+if T4 VRAM allows.
+
 Checkpoints and exports live in `MyDrive/trit-tssm/<RUN_NAME>`. Rerun with the same
 run name to resume the latest complete step-numbered checkpoint; increase
 `TOTAL_STEPS` to continue. Data/config changes require a new run name. The final
 `final.tssm` and `final.tssm.sha256` are saved to Drive. No GPU/Drive credentials
 or training outputs are stored in the notebook.
+The new default run name is `t4-fp32-b8`; to resume an older `t4-fp32-v1` run,
+restore that name and its original batch size 1 and other saved settings.
 
 ```sh
 python tools/tssm-train/train.py 'corpus/**/*.txt' --device cuda \
