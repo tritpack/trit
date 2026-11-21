@@ -60,12 +60,20 @@ def test_colab_cpu_flow(tmp_path, monkeypatch):
         return actual_run(command, **kwargs)
 
     monkeypatch.setattr(subprocess, 'run', run)
+    pinned_revision = '4ec3f7f5604ee10968d6dfbabcfa32a1d31e2f16'
+
+    def git_revision(command, **kwargs):
+        assert command == ['git', '-C', str(REPO), 'rev-parse', 'HEAD']
+        return pinned_revision + '\n'
+
+    monkeypatch.setattr(subprocess, 'check_output', git_revision)
     options = dict(root=str(tmp_path), repo=str(REPO), run_name='smoke', total_steps=1,
                    eval_every=1, seq_len=16, batch_size=1, eval_bytes=16, device='cpu', tiny_data=True)
     namespace = {'TSSM_OPTIONS': options, 'TSSM_SOURCES': manifest}
     for cell in cells:
         exec(compile(cell, str(NOTEBOOK), 'exec'), namespace)
     run_dir = namespace['RUN_DIR']
+    assert json.loads((run_dir/'settings.json').read_text())['repo_revision'] == pinned_revision
     first = torch.load(run_dir/'checkpoint-00000001.pt', weights_only=True)
     assert first['config']['d_model'] == 64 and first['config']['layers'] == 2
     options['total_steps'] = 2
@@ -105,3 +113,6 @@ def test_colab_cpu_flow(tmp_path, monkeypatch):
         exec(compile(cell, str(NOTEBOOK), 'exec'), namespace)
     with pytest.raises(ValueError, match='Run settings changed'):
         exec(compile(cells[2], str(NOTEBOOK), 'exec'), namespace)
+    monkeypatch.setattr(subprocess, 'check_output', lambda *args, **kwargs: '0'*40 + '\n')
+    with pytest.raises(ValueError, match='Repository revision mismatch'):
+        exec(compile(cells[0], str(NOTEBOOK), 'exec'), namespace)
