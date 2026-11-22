@@ -14,6 +14,9 @@ use trit_ssm::{BASELINE_MODEL_ID, Order1, TernarySsm};
 
 pub use trit_ssm::tssm::Tssm as SsmWeights;
 
+/// Embedded v1.0 archival model, in .tssm format.
+pub const BEST_WEIGHTS: &[u8] = include_bytes!("../data/continued-best.tssm");
+
 pub const DEFAULT_CHUNK_LOG2: u8 = 22;
 pub const MAX_CHUNK_LOG2: u8 = 22;
 

@@ -1,5 +1,16 @@
 # trit-bench
 
+For the v1.0 embedded archival model, see [measured default/--best results](V1-BEST.md).
+The `v1-best` example uses the same Canterbury loader and generated 32 MiB
+scaling fixture through `trit_core`, with embedded weights rather than the
+stock benchmark's historical CPU-smoke model:
+
+```sh
+scripts/fetch-corpus.sh
+cargo run --locked --release -p trit-bench --example v1-best -- \
+  ~/.cache/trit-bench/canterbury
+```
+
 ```sh
 scripts/fetch-corpus.sh # default: ~/.cache/trit-bench/canterbury
 cargo run --release -p trit-bench -- \

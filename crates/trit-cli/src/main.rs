@@ -29,6 +29,10 @@ struct Args {
     /// Try SSM mode when compressing, or provide the archive's model when decoding.
     #[arg(long, value_name = "FILE.TSSM")]
     weights: Option<PathBuf>,
+
+    /// Try the embedded archival SSM model (slow). Conflicts with --weights.
+    #[arg(long, conflicts_with = "weights")]
+    best: bool,
 }
 
 fn main() -> ExitCode {
@@ -37,13 +41,21 @@ fn main() -> ExitCode {
         decompress,
         threads,
         weights,
+        best,
     } = Args::parse();
     let encode = compress.is_some();
     let paths = compress.or(decompress).expect("clap requires a mode");
     let source = &paths[0];
     let destination = &paths[1];
 
-    match run(encode, threads, source, destination, weights.as_deref()) {
+    match run(
+        encode,
+        threads,
+        source,
+        destination,
+        weights.as_deref(),
+        best,
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!(
@@ -62,6 +74,7 @@ fn run(
     source: &Path,
     destination: &Path,
     weights: Option<&Path>,
+    best: bool,
 ) -> io::Result<()> {
     let input = BufReader::new(File::open(source)?);
     let weights = weights
@@ -75,6 +88,11 @@ fn run(
             })
         })
         .transpose()?;
+    let weights = if weights.is_none() && (best || !encode) {
+        Some(SsmWeights::parse(trit_core::BEST_WEIGHTS).map_err(io::Error::other)?)
+    } else {
+        weights
+    };
     let directory = destination
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
