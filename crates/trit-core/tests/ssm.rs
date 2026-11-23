@@ -15,6 +15,16 @@ const SMOKE: &[u8] = include_bytes!("../../trit-bench/data/cpu-smoke.tssm");
 const HEADER_LEN: usize = 46;
 const SSM_WINNER: &[u8] = b"# .trit format, version 1.2\n\nAll framing integers are unsigned a";
 
+#[test]
+fn embedded_weights_have_pinned_hash() {
+    assert_eq!(trit_core::BEST_WEIGHTS.len(), 77_268);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(trit_core::BEST_WEIGHTS)),
+        "2f60ea45ce5d1bfdd33671db045447b526c81f176b4680c0c407c521a5580589"
+    );
+    SsmWeights::parse(trit_core::BEST_WEIGHTS).unwrap();
+}
+
 fn encode(raw: &[u8], chunk_log2: u8, threads: usize, weights: &SsmWeights) -> Vec<u8> {
     let mut archive = Vec::new();
     compress_with_weights(raw, &mut archive, chunk_log2, threads, weights).unwrap();

@@ -767,7 +767,7 @@ dependencies = [
 
 [[package]]
 name = "trit-bench"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "trit-bench-zpaq",
  "trit-core",
@@ -777,14 +777,14 @@ dependencies = [
 
 [[package]]
 name = "trit-bench-zpaq"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "trit-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -794,7 +794,7 @@ dependencies = [
 
 [[package]]
 name = "trit-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crc32c",
  "proptest",
@@ -808,14 +808,14 @@ dependencies = [
 
 [[package]]
 name = "trit-lz"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "trit-ssm",
 ]
 
 [[package]]
 name = "trit-rans"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "proptest",
  "trit-rans-oracle",
@@ -830,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "trit-ssm"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "proptest",
  "sha2",
