@@ -1,71 +1,74 @@
-# trit v1.0
+# trit
 
-`trit` is a deterministic, lossless file-compression workspace. This
-codec combines adaptive predictors, an LZ77 match model, a fixed-point mixer,
-and rANS coding. Independent chunks fall back to stored bytes when modeling
-does not reduce their size. By default the writer emits v1.1, unchanged from
-the baseline codec. The reader accepts v1.0 through v1.2.
+trit is a lossless file compressor that pairs a faster default codec with an
+optional ternary state space model. use the default for speed, or try
+`--best` when saving a few more bytes is worth a longer wait. the model ships
+with the binary and needs no download.
+
+## measured v1.0 benchmarks
+
+| input | mode | original bytes | archive bytes | ratio | encode mb/s | decode mb/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| canterbury total | default | 2,810,784 | 524,046 | 0.1864 | 1.232 | 1.132 |
+| canterbury total | `--best` | 2,810,784 | 515,916 | 0.1835 | 0.134 | 0.295 |
+| generated 32 mib fixture | default | 33,554,432 | 7,871,220 | 0.2346 | 9.275 | 9.683 |
+| generated 32 mib fixture | `--best` | 33,554,432 | 7,870,771 | 0.2346 | 0.777 | 1.127 |
+
+measured on an 8 core intel xeon linux vm with 8 threads and 4 mib chunks.
+each file and mode had one warmup and one timed round trip. ratios are
+archive bytes divided by original bytes, and throughput uses decimal mb of
+original input. each canterbury file fits in one chunk, so threads do not
+speed up an individual file there. `--best` saved 8,130 bytes on canterbury
+and 449 bytes on the generated fixture. see the
+[benchmark method and reproduction command](crates/trit-bench/V1-BEST.md).
+
+## install
+
+with homebrew:
 
 ```sh
-cargo build --locked --release -p trit-cli
-target/release/trit -c input.bin input.trit
-target/release/trit -d input.trit restored.bin
-cmp input.bin restored.bin
-# Opt in to archival compression; decoding needs no extra flags.
-target/release/trit --best -c input.bin best.trit
-target/release/trit -d best.trit restored-best.bin
+brew install tritpack/tap/trit
 ```
 
-Both commands take file paths and refuse to overwrite existing destinations.
-`--threads N` models up to N independent 4 MiB chunks in parallel (0 uses every
-core; default 1). Archives are byte-identical for every thread count, and each
-thread holds its own model state.
-Decoding verifies every chunk and the complete output before publishing the
-file. Exit codes are 0 for success, 1 for I/O or format errors, and 2 for
-invalid arguments.
+from source with cargo and rust 1.99.1 or newer:
 
-`--best` opts into the embedded ternary SSM model; the default remains the
-fast baseline, byte-identical to earlier releases. `--best` is archival-speed
-(~0.15 MB/s class per core), not an interactive compressor. Parallelism is per
-4 MiB chunk: it only scales with threads on files larger than 4 MiB. The CLI
-still defaults to one thread; use `--threads 0` for every available core.
+```sh
+cargo install --locked --git https://github.com/tritpack/trit --tag v1.0.0 trit-cli
+```
 
-Use `--weights byte.tssm` to select a custom model (this implies SSM mode).
-`--best` and `--weights` conflict and exit with argument error 2. A v1.2 archive
-stores the weights' SHA-256, not the weights themselves. Decoding automatically
-offers the embedded model when no `--weights` is supplied, checks the header
-hash, and rejects mismatched weights. Custom-model archives still require the
-same custom file unless no chunk selected SSM. `--best` is optional on decode.
-Each chunk uses the smallest payload among stored, baseline and SSM, preferring the
-lower mode number on ties. If no chunk selects SSM, the archive is identical
-to a run without weights and needs no weights to decode. See
-[the training toolkit](tools/tssm-train).
+or download the archive for your system from
+[github releases](https://github.com/tritpack/trit/releases), compare its
+sha256 digest with the companion checksum file, then extract `trit` into a
+directory on your path.
 
-The committed model is [`continued-best.tssm`](crates/trit-core/data/continued-best.tssm),
-77,268 bytes, SHA-256
-`2f60ea45ce5d1bfdd33671db045447b526c81f176b4680c0c407c521a5580589`.
-Its bytes are embedded in the executable; no runtime download is needed.
+## use
 
-See [v1.0 benchmark measurements](crates/trit-bench/V1-BEST.md) for ratios,
-encode/decode speeds and the reproducible benchmark command.
+```sh
+trit -c input.bin input.trit
+trit -d input.trit restored.bin
+cmp input.bin restored.bin
 
-Measured on an 8-core Intel Xeon Linux x86-64 VM, 8 threads, default 4 MiB
-chunks; MB/s uses original decimal MB. One warm-up and one timed round trip:
+trit --best --threads 0 -c input.bin best.trit
+trit -d best.trit restored-best.bin
+```
 
-| Input | Mode | Compressed/original | Encode MB/s | Decode MB/s |
-| --- | --- | ---: | ---: | ---: |
-| Canterbury total | default | 0.1864 | 1.232 | 1.132 |
-| Canterbury total | `--best` | 0.1835 | 0.134 | 0.295 |
-| multi-chunk-32m | default | 0.2346 | 9.275 | 9.683 |
-| multi-chunk-32m | `--best` | 0.2346 | 0.777 | 1.127 |
+trit refuses to overwrite the destination and verifies the decoded bytes
+before publishing the output. it defaults to one thread. `--threads 0` uses
+all available cores, with parallel work split across independent chunks and
+identical archives at every thread count.
 
-The multi-chunk SSM saving is only 449 bytes (hidden by ratio rounding).
-Canterbury saves 8,130 bytes; `--best` does not promise a large gain on every
-input. Every Canterbury file fits in one chunk, so eight threads cannot
-accelerate an individual file there.
+`--weights model.tssm` tries a custom model instead of the one bundled with
+`--best`. if any chunk uses the custom model, decoding requires the same
+weights file. archives that use the bundled model decode without extra flags.
 
-See [the v1 format](FORMAT.md). Run `cargo test --locked --workspace`
-for round trips, golden archive hashes, and corruption tests. CI runs the
-same suite on Linux x86-64 and macOS ARM64 under the `round-trip` gate.
+## read more
 
-Licensed under either [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE).
+- [architecture and profiling](ARCHITECTURE.md)
+- [archive format](FORMAT.md)
+- [model weight format](FORMAT-TSSM.md)
+- [training toolkit](tools/tssm-train)
+
+run `cargo test --locked --workspace` to check round trips, golden archives,
+and corruption handling.
+
+licensed under either [mit](LICENSE-MIT) or [apache 2.0](LICENSE-APACHE).
