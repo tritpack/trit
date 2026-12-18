@@ -115,18 +115,65 @@ jobs:
           pattern: release-*
           path: dist
           merge-multiple: true
-      - name: render the homebrew formula
-        run: |
-          mkdir Formula
-          python3 .github/release/render-formula.py "$TAG" "$GH_REPO" dist > Formula/trit.rb
-          ruby -c Formula/trit.rb
       - name: publish release assets
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          assets=(dist/*.tar.gz dist/*.sha256 Formula/trit.rb)
-          if gh release view "$TAG" > /dev/null; then
-            gh release upload "$TAG" "${assets[@]}" --clobber
+          assets=(dist/*.tar.gz dist/*.sha256)
+          existing_release=false
+          if published=$(gh release view "$TAG" --json assets -q '.assets[].name'); then
+            existing_release=true
+            missing=()
+            for asset in "${assets[@]}"; do
+              if ! grep -Fxq -- "${asset##*/}" <<< "$published"; then
+                missing+=("$asset")
+              fi
+            done
+            if (( ${#missing[@]} == 0 )) && grep -Fxq -- trit.rb <<< "$published"; then
+              exit 0
+            fi
+
+            # Derive new checksums and the formula from binaries that users will actually get.
+            originals=$(mktemp -d)
+            trap 'rm -rf "$originals"' EXIT
+            for archive in dist/*.tar.gz; do
+              name=${archive##*/}
+              if grep -Fxq -- "$name" <<< "$published"; then
+                gh release download "$TAG" --pattern "$name" --dir "$originals"
+                mv "$originals/$name" "$archive"
+                (cd dist && sha256sum "$name" > "$name.sha256")
+              fi
+              if grep -Fxq -- "$name.sha256" <<< "$published"; then
+                gh release download "$TAG" --pattern "$name.sha256" --dir "$originals"
+                mv "$originals/$name.sha256" "$archive.sha256"
+              fi
+            done
+          fi
+
+          mkdir Formula
+          python3 .github/release/render-formula.py "$TAG" "$GH_REPO" dist > Formula/trit.rb
+          ruby -c Formula/trit.rb
+
+          if [[ "$existing_release" == true ]]; then
+            if grep -Fxq -- trit.rb <<< "$published"; then
+              for asset in "${missing[@]}"; do
+                if [[ "$asset" == *.tar.gz ]]; then
+                  gh release download "$TAG" --pattern trit.rb --dir "$originals"
+                  if ! cmp -s "$originals/trit.rb" Formula/trit.rb; then
+                    echo "refusing to restore an archive that may disagree with the published formula" >&2
+                    exit 1
+                  fi
+                  break
+                fi
+              done
+            fi
+            if (( ${#missing[@]} )); then
+              gh release upload "$TAG" "${missing[@]}"
+            fi
+            if ! grep -Fxq -- trit.rb <<< "$published"; then
+              gh release upload "$TAG" Formula/trit.rb
+            fi
           else
-            gh release create "$TAG" "${assets[@]}" --verify-tag --generate-notes
+            gh release create "$TAG" "${assets[@]}" Formula/trit.rb --verify-tag --generate-notes
           fi
