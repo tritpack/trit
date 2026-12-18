@@ -1,0 +1,40 @@
+class Trit < Formula
+  desc "lossless file compression with an optional ternary state space model"
+  homepage "https://github.com/$repository"
+  version "$version"
+  license any_of: ["MIT", "Apache-2.0"]
+
+  on_macos do
+    on_arm do
+      url "$release_url/$macos_arm64_archive"
+      sha256 "$macos_arm64_sha256"
+    end
+    on_intel do
+      url "$release_url/$macos_intel_archive"
+      sha256 "$macos_intel_sha256"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "$release_url/$linux_arm64_archive"
+      sha256 "$linux_arm64_sha256"
+    end
+    on_intel do
+      url "$release_url/$linux_intel_archive"
+      sha256 "$linux_intel_sha256"
+    end
+  end
+
+  def install
+    bin.install "trit"
+  end
+
+  test do
+    input = "ternary round trip\n" * 128
+    (testpath/"input").write input
+    system bin/"trit", "-c", "input", "input.trit"
+    system bin/"trit", "-d", "input.trit", "output"
+    assert_equal input, (testpath/"output").read
+  end
+end

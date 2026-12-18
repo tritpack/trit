@@ -1,0 +1,166 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: existing version tag to build (for example, v1.0.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.ref.outputs.tag }}
+      commit: ${{ steps.commit.outputs.sha }}
+    steps:
+      - name: validate tag
+        id: ref
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9][A-Za-z0-9._+-]*$ ]]; then
+            echo "expected a version tag beginning with v and a digit" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: refs/tags/${{ steps.ref.outputs.tag }}
+          persist-credentials: false
+      - name: resolve commit
+        id: commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.platform }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            platform: macos-arm64
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            platform: macos-x86_64
+            target: x86_64-apple-darwin
+          - os: ubuntu-22.04
+            platform: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            platform: linux-arm64
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - name: build and package trit
+        shell: bash
+        run: |
+          rustup target add "$TARGET"
+          cargo build --locked --release -p trit-cli --target "$TARGET"
+          mkdir -p package dist
+          cp "target/$TARGET/release/trit" LICENSE-MIT LICENSE-APACHE package/
+          archive="trit-$TAG-$PLATFORM.tar.gz"
+          tar -czf "dist/$archive" -C package trit LICENSE-MIT LICENSE-APACHE
+          cd dist
+          shasum -a 256 "$archive" > "$archive.sha256"
+      - name: round trip with the packaged binary
+        shell: bash
+        run: |
+          scratch=$(mktemp -d)
+          tar -xzf "dist/trit-$TAG-$PLATFORM.tar.gz" -C "$scratch"
+          cd "$scratch"
+          printf 'ternary round trip\n%.0s' {1..128} > input
+          ./trit -c input input.trit
+          ./trit -d input.trit output
+          cmp input output
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: publish release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archives=(dist/*.tar.gz)
+          patterns=()
+          assets=()
+          for archive in "${archives[@]}"; do
+            name=${archive##*/}
+            if [[ ! -s "$archive" || ! -s "$archive.sha256" ]]; then
+              echo "missing or empty build artifact for $name" >&2
+              exit 1
+            fi
+            (cd dist && sha256sum --check --strict -- "$name.sha256")
+            assets+=("$archive" "$archive.sha256")
+            patterns+=(--pattern "$name" --pattern "$name.sha256")
+          done
+
+          if published=$(gh release view "$TAG" --json assets -q '.assets[] | [.name, .size] | @tsv'); then
+            declare -A sizes=()
+            while IFS=$'\t' read -r name bytes; do
+              if [[ -n "$name" ]]; then
+                sizes["$name"]=$bytes
+              fi
+            done <<< "$published"
+            for archive in "${archives[@]}"; do
+              name=${archive##*/}
+              if [[ ${sizes[$name]:-0} -gt 0 && ${sizes[$name.sha256]:-0} -gt 0 ]]; then
+                continue
+              fi
+              for asset in "$name" "$name.sha256"; do
+                if [[ -n ${sizes[$asset]+present} ]]; then
+                  gh release delete-asset "$TAG" "$asset" --yes
+                fi
+              done
+              gh release upload "$TAG" "$archive" "$archive.sha256"
+            done
+          else
+            gh release create "$TAG" "${assets[@]}" --verify-tag --generate-notes
+          fi
+
+          published_dir=$(mktemp -d)
+          trap 'rm -rf "$published_dir"' EXIT
+          gh release download "$TAG" "${patterns[@]}" --dir "$published_dir"
+          mkdir Formula
+          python3 .github/release/render-formula.py "$TAG" "$GH_REPO" "$published_dir" > Formula/trit.rb
+          ruby -c Formula/trit.rb
+          gh release upload "$TAG" Formula/trit.rb --clobber
