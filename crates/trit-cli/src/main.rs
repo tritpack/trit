@@ -31,7 +31,7 @@ struct Args {
     #[arg(long, value_name = "FILE.TSSM")]
     weights: Option<PathBuf>,
 
-    /// Try the embedded archival SSM model (slow). Conflicts with --weights.
+    /// Try the embedded fast SSM model. Conflicts with --weights.
     #[arg(long, conflicts_with = "weights")]
     best: bool,
 
@@ -109,11 +109,6 @@ fn run(
             })
         })
         .transpose()?;
-    let weights = if weights.is_none() && (best || !encode) {
-        Some(SsmWeights::parse(trit_core::BEST_WEIGHTS).map_err(io::Error::other)?)
-    } else {
-        weights
-    };
     let directory = destination
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -121,28 +116,39 @@ fn run(
     let mut temp = NamedTempFile::new_in(directory)?;
     {
         let mut output = BufWriter::new(temp.as_file_mut());
-        match (encode, &weights) {
-            (true, Some(weights)) => trit_core::compress_with_weights(
+        match (encode, best, &weights) {
+            (true, true, _) => trit_core::compress_best(
+                input,
+                &mut output,
+                trit_core::DEFAULT_CHUNK_LOG2,
+                threads,
+            )?,
+            (true, false, Some(weights)) => trit_core::compress_with_weights(
                 input,
                 &mut output,
                 trit_core::DEFAULT_CHUNK_LOG2,
                 threads,
                 weights,
             )?,
-            (true, None) if baseline => trit_core::compress_with_threads(
+            (true, false, None) if baseline => trit_core::compress_with_threads(
                 input,
                 &mut output,
                 trit_core::DEFAULT_CHUNK_LOG2,
                 threads,
             )?,
-            (true, None) => trit_core::compress_fast_with_threads(
+            (true, false, None) => trit_core::compress_fast_with_threads(
                 input,
                 &mut output,
                 trit_core::DEFAULT_FAST_CHUNK_LOG2,
                 threads,
             )?,
-            (false, _) => {
-                trit_core::decompress_with_weights(input, &mut output, threads, weights.as_ref())?;
+            (false, _, _) => {
+                trit_core::decompress_with_bundled_weights(
+                    input,
+                    &mut output,
+                    threads,
+                    weights.as_ref(),
+                )?;
             }
         }
         output.flush()?;

@@ -25,3 +25,21 @@ pub fn samples() -> [(&'static str, Vec<u8>); 6] {
         ),
     ]
 }
+
+#[allow(dead_code)]
+pub fn fast_ssm_records() -> String {
+    use std::fmt::Write;
+
+    let mut text = String::new();
+    for i in 0..512 {
+        writeln!(
+            text,
+            "record {i:04} points to sector {:04}, offset {:04}; the record is {}.",
+            i * 313 % 1024,
+            i * 733 % 2048,
+            ["new", "ready", "old", "pending"][i % 4],
+        )
+        .unwrap();
+    }
+    text
+}

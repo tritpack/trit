@@ -164,7 +164,7 @@ fn validates_version_1_3_header_and_rejects_mode_three_in_legacy_versions() {
     let archive = encode(&[0; 128], 10, 1);
     assert_eq!(archive[HEADER + 4], 3);
     for (index, value, reason) in [
-        (5, 4, "version"),
+        (5, 5, "version"),
         (7, 0, "version"),
         (7, 3, "version"),
         (8, MAX_CHUNK_LOG2 + 1, "chunk_log2"),
@@ -188,6 +188,9 @@ fn validates_version_1_3_header_and_rejects_mode_three_in_legacy_versions() {
         fix_header_crc(&mut legacy);
         assert_invalid(&legacy[..PAYLOAD], "chunk mode");
     }
+    let mut wrong_mode = archive;
+    wrong_mode[HEADER + 4] = 4;
+    assert_invalid(&wrong_mode[..PAYLOAD], "chunk mode");
 }
 
 #[test]

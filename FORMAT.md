@@ -1,23 +1,24 @@
-# .trit format, version 1.3
+# .trit format, version 1.4
 
 All framing integers are unsigned and big-endian, with no alignment or padding.
-Readers accept major 1, minor 0 through 3. Versions 1.0 and 1.1 apply the same
+Readers accept major 1, minor 0 through 4. Versions 1.0 and 1.1 apply the same
 mode rules, including baseline modeled mode under a 1.0 header. Historical 1.0
-writers emitted only stored chunks. The fast writer always emits 1.3, even for
+writers emitted only stored chunks. The byte LZ77 writer always emits 1.3, even for
 empty or all-stored archives. The baseline and weights-enabled writers emit
 1.1 unless the archive contains at least one SSM-modeled chunk, in which case
-they emit 1.2.
+they emit 1.2. The `--best` writer emits 1.4 if a chunk selects fast SSM,
+otherwise it emits the same 1.1 archive as the baseline writer.
 
 ## Header (46 bytes)
 
 | Field | Bytes | Value |
 | --- | ---: | --- |
 | Magic | 4 | ASCII `TRIT` |
-| Major, minor | 2 | One byte each: 1, then 0–3 |
-| Flags | 2 | Zero in 1.0 and 1.1; `SSM_FLAG = 1` in 1.2; `FAST_FLAG = 2` in 1.3 |
-| Chunk log2 | 1 | Maximum chunk size is `2^chunk_log2` bytes (0–22); `DEFAULT_FAST_CHUNK_LOG2 = 20` (1 MiB) for fast, 22 (4 MiB) otherwise |
-| Model ID | 1 | 1 (ternary micro-SSM arch v1) in 1.2; zero otherwise |
-| Weights hash | 32 | SHA-256 of the whole external `.tssm` file in 1.2; all zero otherwise |
+| Major, minor | 2 | One byte each: 1, then 0–4 |
+| Flags | 2 | Zero in 1.0 and 1.1; `SSM_FLAG = 1` in 1.2; `FAST_FLAG = 2` in 1.3; `FAST_SSM_FLAG = 4` in 1.4 |
+| Chunk log2 | 1 | Maximum chunk size is `2^chunk_log2` bytes (0–22); `DEFAULT_FAST_CHUNK_LOG2 = 20` (1 MiB) for byte LZ77, 22 (4 MiB) otherwise |
+| Model ID | 1 | 1 (ternary micro-SSM arch v1) in 1.2 and 1.4; zero otherwise |
+| Weights hash | 32 | SHA-256 of the whole external `.tssm` file in 1.2 and 1.4; all zero otherwise |
 | Header CRC32C | 4 | CRC32C (Castagnoli) of the preceding 42 bytes |
 
 ## Chunk (repeated)
@@ -25,10 +26,10 @@ they emit 1.2.
 | Field | Bytes | Value |
 | --- | ---: | --- |
 | Raw length | 4 | 1 to the maximum chunk size, inclusive |
-| Mode | 1 | 0 for stored; 1 for baseline modeled; 2 for SSM-modeled; 3 for byte LZ77 + rANS |
+| Mode | 1 | 0 for stored; 1 for baseline modeled; 2 for SSM-modeled; 3 for byte LZ77 + rANS; 4 for fast SSM |
 | Payload length | 4 | Equal to raw length for stored; nonzero and less than raw length otherwise |
 | Raw CRC32C | 4 | CRC32C of the uncompressed chunk |
-| Payload | Payload length | Unmodified bytes for mode 0; binary rANS for modes 1 and 2; sequence payload below for mode 3 |
+| Payload | Payload length | Unmodified bytes for mode 0; binary rANS for modes 1, 2 and 4; sequence payload below for mode 3 |
 
 The encoder fills each chunk to its maximum size except for the last.
 Readers also accept shorter intermediate chunks.
@@ -112,6 +113,31 @@ renormalization stream. Each state is in `[2^23, 2^31)`. Decode symbol index
 `state = freq * floor(state / 4096) + slot - start`. While the state is below
 `2^23`, shift it left by eight and OR in the next renormalization byte.
 All states must finish at `2^23` with no remaining bytes.
+
+### Mode 4: fast ternary SSM with adaptive probability map
+
+Mode 4 uses the mode-1 models and mixer, followed by an adaptive probability
+map (APM). At active match lengths below 5 before the first bit, count eligible
+bytes starting at zero in each chunk; the decision stays fixed through the byte
+even if the match breaks mid-byte. Use the SSM and advance its byte adapter
+only on eligible bytes whose count is divisible by 4. On all other bytes use
+a neutral SSM probability of 2048 without advancing the SSM or its adapter.
+
+For each tuple of the high four bits of the 12-bit mixed and order-1
+probabilities and the mode-1 mixer set (using the current per-bit match
+length), the APM has 16 binary counters. Counter 8 is the anchor. Let
+`a` be its 12-bit prediction and `s` the high four bits of the 12-bit SSM
+probability. If `s == 8`, the APM prediction is `a`; otherwise it is
+`(7*a + p[s] + 4) / 8` (integer division), where `p[s]` is counter `s`'s
+12-bit prediction. Code with the average of the mixed and APM
+probabilities, rounded up. Update the anchor on every bit and also
+counter `s` when `s != 8`. Counters start at probability 32768 on a 16-bit
+scale, with count zero; they use the order-2 counter update rule (limit 30).
+The mode-1 models and mixer predict and update on every bit.
+The writer uses a bundled D=32, L=1, expand=1 model and chooses the smallest
+of modes 0, 1 and 4 for each chunk, preferring the lower mode number on ties.
+Mode 4 requires a 1.4 header and matching weights. Modes 2 and 3 are not
+valid in a 1.4 archive. Modes 0 and 1 retain their baseline rules.
 
 ## Trailer (41 bytes)
 
@@ -248,7 +274,7 @@ CRC fields are big-endian, unlike the rANS state. SHA-256 is the standard
 0..41 inclusive. Chunk CRC covers raw chunk bytes only. Trailer SHA covers
 concatenated raw bytes only, with no framing or compressed bytes.
 
-Reject bad magic, versions outside major 1/minor 0..1, nonzero flags/model/hash,
+Reject bad magic, versions outside major 1/minor 0..4, invalid flags/model/hash,
 chunk_log2>22, unknown mode, raw length zero or above the header maximum,
 stored length inequality, modeled length zero or >=raw length, invalid rANS
 initialization/renormalization/termination, CRC mismatch, total raw length

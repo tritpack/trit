@@ -9,7 +9,10 @@ mod fixtures;
 #[test]
 fn best_round_trips_every_fixture_without_decoder_flags() {
     let dir = tempdir().unwrap();
-    for (name, raw) in fixtures::samples() {
+    for (name, raw) in fixtures::samples()
+        .into_iter()
+        .chain([("fast", fixtures::fast_ssm_records().into_bytes())])
+    {
         let source = dir.path().join(name);
         let archive = dir.path().join(format!("{name}.trit"));
         let output = dir.path().join(format!("{name}.out"));
@@ -21,6 +24,11 @@ fn best_round_trips_every_fixture_without_decoder_flags() {
             .arg(&archive)
             .assert()
             .success();
+        if name == "fast" {
+            let bytes = fs::read(&archive).unwrap();
+            assert_eq!(&bytes[5..8], &[4, 0, 4]);
+            assert_eq!(bytes[50], 4);
+        }
         cargo_bin_cmd!("trit")
             .arg("-d")
             .arg(&archive)
@@ -32,7 +40,7 @@ fn best_round_trips_every_fixture_without_decoder_flags() {
 }
 
 #[test]
-fn best_ssm_header_and_wrong_weights() {
+fn bundled_v1_2_archives_still_decode_and_reject_wrong_weights() {
     let dir = tempdir().unwrap();
     let source = dir.path().join("source");
     let archive = dir.path().join("archive");
@@ -44,12 +52,15 @@ fn best_ssm_header_and_wrong_weights() {
         include_bytes!("../../trit-bench/data/cpu-smoke.tssm"),
     )
     .unwrap();
-    cargo_bin_cmd!("trit")
-        .args(["--best", "-c"])
-        .arg(&source)
-        .arg(&archive)
-        .assert()
-        .success();
+    let weights = trit_core::SsmWeights::parse(trit_core::BEST_WEIGHTS).unwrap();
+    trit_core::compress_with_weights(
+        fs::File::open(&source).unwrap(),
+        fs::File::create(&archive).unwrap(),
+        trit_core::DEFAULT_CHUNK_LOG2,
+        1,
+        &weights,
+    )
+    .unwrap();
     let bytes = fs::read(&archive).unwrap();
     assert_eq!(bytes[5], 2, "fixture must select SSM");
     cargo_bin_cmd!("trit")
