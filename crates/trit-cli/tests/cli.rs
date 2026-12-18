@@ -136,6 +136,44 @@ fn round_trips_every_fixture() {
 }
 
 #[test]
+fn default_and_baseline_write_their_respective_versions() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("source");
+    let raw = b"trit: old and new archives both decode.\n".repeat(8);
+    fs::write(&source, &raw).unwrap();
+    for (flags, minor) in [(&[][..], 3), (&["--baseline"][..], 1)] {
+        let archive = dir.path().join(format!("{minor}.trit"));
+        let output = dir.path().join(format!("{minor}.restored"));
+        cargo_bin_cmd!("trit")
+            .args(flags)
+            .arg("-c")
+            .arg(&source)
+            .arg(&archive)
+            .assert()
+            .success();
+        assert_eq!(fs::read(&archive).unwrap()[5], minor);
+        cargo_bin_cmd!("trit")
+            .arg("-d")
+            .arg(&archive)
+            .arg(&output)
+            .assert()
+            .success();
+        assert_eq!(fs::read(output).unwrap(), raw);
+    }
+}
+
+#[test]
+fn baseline_conflicts_with_best_and_weights() {
+    for flags in [&["--best"][..], &["--weights", "model.tssm"][..]] {
+        cargo_bin_cmd!("trit")
+            .args(flags)
+            .args(["--baseline", "-c", "input", "output"])
+            .assert()
+            .code(2);
+    }
+}
+
+#[test]
 fn threads_flag_writes_identical_archives() {
     let dir = tempdir().unwrap();
     let source = dir.path().join("source");

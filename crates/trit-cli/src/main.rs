@@ -21,9 +21,9 @@ struct Args {
     #[arg(short = 'd', action = clap::ArgAction::Set, num_args = 2, value_names = ["IN.TRIT", "OUT"])]
     decompress: Option<Vec<PathBuf>>,
 
-    /// Chunks to model in parallel; 0 uses every core. Output is identical
+    /// Chunks to process in parallel; 0 uses every core. Output is identical
     /// for every value.
-    #[arg(long, value_name = "N", default_value_t = 1)]
+    #[arg(long, value_name = "N", default_value_t = 0)]
     threads: usize,
 
     /// Try SSM mode when compressing, or provide the archive's model when decoding.
@@ -33,6 +33,10 @@ struct Args {
     /// Try the embedded archival SSM model (slow). Conflicts with --weights.
     #[arg(long, conflicts_with = "weights")]
     best: bool,
+
+    /// Use the v1.1 bit-level codec when compressing.
+    #[arg(long, conflicts_with_all = ["best", "weights"])]
+    baseline: bool,
 }
 
 fn main() -> ExitCode {
@@ -42,6 +46,7 @@ fn main() -> ExitCode {
         threads,
         weights,
         best,
+        baseline,
     } = Args::parse();
     let encode = compress.is_some();
     let paths = compress.or(decompress).expect("clap requires a mode");
@@ -55,6 +60,7 @@ fn main() -> ExitCode {
         destination,
         weights.as_deref(),
         best,
+        baseline,
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -75,6 +81,7 @@ fn run(
     destination: &Path,
     weights: Option<&Path>,
     best: bool,
+    baseline: bool,
 ) -> io::Result<()> {
     let input = BufReader::new(File::open(source)?);
     let weights = weights
@@ -108,10 +115,16 @@ fn run(
                 threads,
                 weights,
             )?,
-            (true, None) => trit_core::compress_with_threads(
+            (true, None) if baseline => trit_core::compress_with_threads(
                 input,
                 &mut output,
                 trit_core::DEFAULT_CHUNK_LOG2,
+                threads,
+            )?,
+            (true, None) => trit_core::compress_fast_with_threads(
+                input,
+                &mut output,
+                trit_core::DEFAULT_FAST_CHUNK_LOG2,
                 threads,
             )?,
             (false, _) => {

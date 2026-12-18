@@ -1,9 +1,12 @@
-//! Byte-wise binary rANS, compatible with Fabian Giesen's public-domain ryg_rans.
+//! Binary rANS, compatible with Fabian Giesen's public-domain ryg_rans, and
+//! four-way interleaved static rANS for byte symbols.
 //!
 //! Encode in reverse order and decode in forward order with the same probabilities.
 //! Probabilities are clamped to `1..=4095` in both directions. The stream contains
 //! neither a symbol count nor a checksum: callers must supply the count and should
 //! use an outer checksum to detect arbitrary corruption.
+
+pub mod byte_rans;
 
 /// Probability precision (a total frequency of 4096).
 pub const PROB_BITS: u32 = 12;
@@ -14,9 +17,9 @@ const UPPER: u32 = LOWER << 8;
 /// A malformed or incomplete rANS stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// Not enough bytes to initialize or renormalize the state.
+    /// The payload ends before decoding can finish.
     Truncated,
-    /// The initial or terminal state is invalid, or bytes remain at the end.
+    /// The payload is invalid or does not match the expected output length.
     Corrupt,
 }
 
