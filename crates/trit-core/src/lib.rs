@@ -1,5 +1,6 @@
 //! Streaming reader and writer for .trit v1 archives.
 
+mod fast;
 mod modeled;
 
 use std::{
@@ -18,6 +19,7 @@ pub use trit_ssm::tssm::Tssm as SsmWeights;
 pub const BEST_WEIGHTS: &[u8] = include_bytes!("../data/continued-best.tssm");
 
 pub const DEFAULT_CHUNK_LOG2: u8 = 22;
+pub const DEFAULT_FAST_CHUNK_LOG2: u8 = 20;
 pub const MAX_CHUNK_LOG2: u8 = 22;
 
 const MAGIC: &[u8; 4] = b"TRIT";
@@ -25,11 +27,14 @@ const VERSION: [u8; 2] = [1, 1];
 const SSM_MINOR: u8 = 2;
 const SSM_FLAG: u16 = 1;
 const SSM_MODEL_ID: u8 = 1;
+const FAST_MINOR: u8 = 3;
+const FAST_FLAG: u16 = 2;
 const HEADER_LEN: usize = 42;
 const FRAME_FIELDS_LEN: usize = 9;
 const STORED: u8 = 0;
 const MODELED: u8 = 1;
 const SSM_MODELED: u8 = 2;
+const FAST_LZ_RANS: u8 = 3;
 const END: u8 = 0xff;
 
 /// Writes a deterministic archive in independent chunks of up to 4 MiB.
@@ -71,6 +76,88 @@ pub fn compress_with_weights(
     weights: &SsmWeights,
 ) -> io::Result<()> {
     compress_inner(input, output, chunk_log2, threads, Some(weights))
+}
+
+/// Writes a fast v1.3 archive in independent chunks of up to 1 MiB, using
+/// all available cores.
+pub fn compress_fast(input: impl Read, output: impl Write) -> io::Result<()> {
+    compress_fast_with_threads(input, output, DEFAULT_FAST_CHUNK_LOG2, 0)
+}
+
+/// Like [compress_fast], with chunks of up to `2^chunk_log2` bytes.
+///
+/// `threads == 0` uses one thread per available core. The archive is
+/// byte-identical for every thread count.
+pub fn compress_fast_with_threads(
+    mut input: impl Read,
+    mut output: impl Write,
+    chunk_log2: u8,
+    threads: usize,
+) -> io::Result<()> {
+    let max_chunk = chunk_size(chunk_log2)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid chunk_log2"))?;
+    let mut workers = Workers::new(threads)?;
+    let mut header = [0; HEADER_LEN];
+    header[..4].copy_from_slice(MAGIC);
+    header[4..6].copy_from_slice(&[1, FAST_MINOR]);
+    header[6..8].copy_from_slice(&FAST_FLAG.to_be_bytes());
+    header[8] = chunk_log2;
+    output.write_all(&header)?;
+    output.write_all(&crc32c(&header).to_be_bytes())?;
+
+    let mut jobs: Vec<EncodeJob> = Vec::new();
+    let mut sha = Sha256::new();
+    let mut total_len = 0;
+    let mut eof = false;
+    while !eof {
+        let mut batch = 0;
+        while batch < workers.width() && !eof {
+            if jobs.len() == batch {
+                jobs.push(EncodeJob::default());
+            }
+            let raw = &mut jobs[batch].raw;
+            raw.resize(max_chunk, 0);
+            let len = fill_chunk(&mut input, raw)?;
+            raw.truncate(len);
+            eof = len < max_chunk;
+            if len != 0 {
+                batch += 1;
+            }
+        }
+
+        workers.run(&mut jobs[..batch], |lane, job| {
+            let encoded = lane.fast().encode(&job.raw);
+            (job.mode, job.encoded) = if encoded.len() < job.raw.len() {
+                (FAST_LZ_RANS, encoded)
+            } else {
+                (STORED, Vec::new())
+            };
+            job.raw_crc = crc32c(&job.raw);
+        });
+        for job in &jobs[..batch] {
+            let raw_len = job.raw.len();
+            total_len = add_length(total_len, raw_len)?;
+            sha.update(&job.raw);
+            let payload = if job.mode == STORED {
+                &job.raw
+            } else {
+                &job.encoded
+            };
+            let mut frame = [0; 4 + FRAME_FIELDS_LEN];
+            frame[..4].copy_from_slice(&(raw_len as u32).to_be_bytes());
+            frame[4] = job.mode;
+            frame[5..9].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+            frame[9..].copy_from_slice(&job.raw_crc.to_be_bytes());
+            output.write_all(&frame)?;
+            output.write_all(payload)?;
+        }
+    }
+
+    let mut trailer = [0; 41];
+    trailer[0] = END;
+    trailer[1..9].copy_from_slice(&total_len.to_be_bytes());
+    trailer[9..].copy_from_slice(&sha.finalize());
+    output.write_all(&trailer)
 }
 
 fn compress_inner(
@@ -262,6 +349,7 @@ pub fn decompress_with_weights(
                 SSM_MODELED => lane
                     .ssm(matching_weights.unwrap())
                     .decode(&job.payload, &mut job.chunk),
+                FAST_LZ_RANS => fast::decode(&job.payload, &mut job.chunk),
                 _ => Ok(()),
             };
         });
@@ -286,6 +374,7 @@ struct EncodeJob {
     raw: Vec<u8>,
     mode: u8,
     encoded: Vec<u8>,
+    raw_crc: u32,
 }
 
 struct DecodeJob {
@@ -330,6 +419,7 @@ fn read_frame(
     let fields = read_array::<FRAME_FIELDS_LEN>(input)?;
     match fields[0] {
         STORED | MODELED => {}
+        FAST_LZ_RANS if header.is_fast => {}
         SSM_MODELED => {
             let hash = header.weights_hash.ok_or_else(|| {
                 invalid(
@@ -374,10 +464,15 @@ struct Workers {
 struct Lane {
     baseline: Option<modeled::Pipeline<Order1>>,
     ssm: Option<modeled::Pipeline<TernarySsm>>,
+    fast: Option<fast::FastEncoder>,
     probabilities: Vec<u16>,
 }
 
 impl Lane {
+    fn fast(&mut self) -> &mut fast::FastEncoder {
+        self.fast.get_or_insert_with(fast::FastEncoder::default)
+    }
+
     fn encode(&mut self, raw: &[u8], weights: Option<&SsmWeights>) -> (u8, Vec<u8>) {
         let mut probabilities = std::mem::take(&mut self.probabilities);
         let baseline = self.baseline().encode(raw, &mut probabilities);
@@ -469,6 +564,7 @@ fn fill_chunk(input: &mut impl Read, chunk: &mut [u8]) -> io::Result<usize> {
 struct Header {
     max_chunk: usize,
     weights_hash: Option<[u8; 32]>,
+    is_fast: bool,
 }
 
 fn read_header(input: &mut impl Read) -> io::Result<Header> {
@@ -480,11 +576,20 @@ fn read_header(input: &mut impl Read) -> io::Result<Header> {
     if &header[..4] != MAGIC {
         return Err(invalid("invalid .trit magic"));
     }
-    if header[4] != 1 || header[5] > SSM_MINOR {
+    if header[4] != 1 || header[5] > FAST_MINOR {
         return Err(invalid("unsupported .trit version"));
     }
     let flags = u16::from_be_bytes(header[6..8].try_into().unwrap());
-    let weights_hash = if header[5] == SSM_MINOR {
+    let is_fast = header[5] == FAST_MINOR;
+    let weights_hash = if is_fast {
+        if flags != FAST_FLAG {
+            return Err(invalid("unsupported header flags for .trit version 1.3"));
+        }
+        if header[9..] != [0; 33] {
+            return Err(invalid("unsupported model ID or weights hash"));
+        }
+        None
+    } else if header[5] == SSM_MINOR {
         let hash = header[10..].try_into().unwrap();
         if flags != SSM_FLAG {
             return Err(ssm_header_error(
@@ -509,6 +614,7 @@ fn read_header(input: &mut impl Read) -> io::Result<Header> {
     Ok(Header {
         max_chunk,
         weights_hash,
+        is_fast,
     })
 }
 

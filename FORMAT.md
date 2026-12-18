@@ -1,21 +1,23 @@
-# .trit format, version 1.2
+# .trit format, version 1.3
 
 All framing integers are unsigned and big-endian, with no alignment or padding.
-Readers accept major 1, minor 0 through 2. Versions 1.0 and 1.1 apply the same
+Readers accept major 1, minor 0 through 3. Versions 1.0 and 1.1 apply the same
 mode rules, including baseline modeled mode under a 1.0 header. Historical 1.0
-writers emitted only stored chunks. Writers emit 1.1 unless the archive contains
-at least one SSM-modeled chunk, in which case they emit 1.2.
+writers emitted only stored chunks. The fast writer always emits 1.3, even for
+empty or all-stored archives. The baseline and weights-enabled writers emit
+1.1 unless the archive contains at least one SSM-modeled chunk, in which case
+they emit 1.2.
 
 ## Header (46 bytes)
 
 | Field | Bytes | Value |
 | --- | ---: | --- |
 | Magic | 4 | ASCII `TRIT` |
-| Major, minor | 2 | One byte each: 1, then 0–2 |
-| Flags | 2 | Zero in 1.0 and 1.1; bit 0 (`SSM`) set in 1.2; all other bits zero |
-| Chunk log2 | 1 | Maximum chunk size is `2^chunk_log2` bytes (0–22, default 22) |
-| Model ID | 1 | Zero in 1.0 and 1.1; 1 (ternary micro-SSM arch v1) in 1.2 |
-| Weights hash | 32 | All zero in 1.0 and 1.1; SHA-256 of the whole external `.tssm` file in 1.2 |
+| Major, minor | 2 | One byte each: 1, then 0–3 |
+| Flags | 2 | Zero in 1.0 and 1.1; `SSM_FLAG = 1` in 1.2; `FAST_FLAG = 2` in 1.3 |
+| Chunk log2 | 1 | Maximum chunk size is `2^chunk_log2` bytes (0–22); `DEFAULT_FAST_CHUNK_LOG2 = 20` (1 MiB) for fast, 22 (4 MiB) otherwise |
+| Model ID | 1 | 1 (ternary micro-SSM arch v1) in 1.2; zero otherwise |
+| Weights hash | 32 | SHA-256 of the whole external `.tssm` file in 1.2; all zero otherwise |
 | Header CRC32C | 4 | CRC32C (Castagnoli) of the preceding 42 bytes |
 
 ## Chunk (repeated)
@@ -23,10 +25,10 @@ at least one SSM-modeled chunk, in which case they emit 1.2.
 | Field | Bytes | Value |
 | --- | ---: | --- |
 | Raw length | 4 | 1 to the maximum chunk size, inclusive |
-| Mode | 1 | 0 for stored; 1 for baseline modeled; 2 for SSM-modeled |
-| Payload length | 4 | Equal to raw length for stored; nonzero and less than raw length for modeled |
+| Mode | 1 | 0 for stored; 1 for baseline modeled; 2 for SSM-modeled; 3 for byte LZ77 + rANS |
+| Payload length | 4 | Equal to raw length for stored; nonzero and less than raw length otherwise |
 | Raw CRC32C | 4 | CRC32C of the uncompressed chunk |
-| Payload | Payload length | Unmodified bytes for stored; rANS stream for modeled |
+| Payload | Payload length | Unmodified bytes for mode 0; binary rANS for modes 1 and 2; sequence payload below for mode 3 |
 
 The encoder fills each chunk to its maximum size except for the last.
 Readers also accept shorter intermediate chunks.
@@ -54,12 +56,62 @@ requires a 1.2 header with the SSM flag and model ID 1, and weights matching the
 full header hash. Missing or mismatched weights are invalid data; the reader
 reports the expected hash. Modes 0 and 1 use the same rules as in 1.1.
 
-Without weights, the writer tries mode 1 and falls back to mode 0. With
+The baseline writer tries mode 1 and falls back to mode 0. With
 weights, it tries modes 1 and 2 and chooses the smallest of the two modeled
 payloads and the raw bytes for each chunk. Ties prefer the lower mode number.
 A v1.2 archive may therefore mix all three modes. If no chunk selects mode 2
 (including empty input), the writer emits the same v1.1 archive as a run
 without weights.
+
+### Mode 3: byte LZ77 and four-way static byte rANS
+
+Mode 3 requires a 1.3 header. The fast writer chooses mode 0 whenever the mode-3
+payload is not strictly smaller than the raw bytes. A 1.3 reader also accepts
+mode 1 with its unchanged baseline rules.
+
+The payload starts with seven big-endian `u32` fields:
+`num_sequences`, `literals_len`, `lit_stream_len`, `ll_stream_len`,
+`ml_stream_len`, `of_stream_len`, and `extra_bits_len`. The last five
+fields are byte lengths of the five streams that follow, in the same order.
+The first four streams are byte rANS, decoding to `literals_len` literal bytes
+and `num_sequences` bytes each of literal-length, match-length and offset
+codes. The last stream holds extra bits.
+
+For each sequence, read the codes and their extra bits in literal-length,
+match-length, offset order:
+
+| Field | Direct code (no extra bits) | Extended code and bits |
+| --- | --- | --- |
+| Literal length `v` | `v` for 0–15 | `12 + b` |
+| Match length minus 4, `v` | `v` for 0–31 | `27 + b` |
+| Backward offset `v` (at least 1) | — | `b` |
+
+For extended codes, `b = floor(log2(v))` and the next `b` low-order bits
+give `v - 2^b`. The bitstream fills bytes from least to most significant bit,
+with zero padding only in the unused high bits of the last byte. Emit the
+specified literals, then copy the match from the given distance behind the
+current output position, allowing newly copied bytes to become match source
+bytes. After all sequences, emit remaining literals. The result must match the
+raw chunk length exactly; references before the start of the chunk, out-of-range
+lengths, unused bytes, and nonzero padding are invalid.
+
+An empty byte rANS stream has no bytes. Otherwise its first byte is a tag:
+
+- `0`: one more byte gives the repeated symbol.
+- `1`: exactly the requested number of uncompressed bytes follow.
+- `2`: one byte gives the number of table entries minus one. Entries are in
+  strictly increasing symbol order. Each contains the symbol byte and the
+  frequency minus one: values below 128 occupy one byte; larger values use
+  two bytes, with the high byte first and its high bit set. Positive frequencies
+  must sum to 4096. Each symbol starts at the sum of preceding frequencies.
+
+After the tag-2 table, four little-endian `u32` initial states precede a shared
+renormalization stream. Each state is in `[2^23, 2^31)`. Decode symbol index
+`i` from state `i mod 4`: find the symbol whose frequency range contains
+`slot = state mod 4096`, then set
+`state = freq * floor(state / 4096) + slot - start`. While the state is below
+`2^23`, shift it left by eight and OR in the next renormalization byte.
+All states must finish at `2^23` with no remaining bytes.
 
 ## Trailer (41 bytes)
 

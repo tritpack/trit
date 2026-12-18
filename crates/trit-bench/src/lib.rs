@@ -137,8 +137,9 @@ pub fn load_corpus(dir: &Path) -> io::Result<Vec<Sample>> {
 
 #[derive(Clone, Copy)]
 enum Codec {
-    /// `trit` with this many threads; 1 is the sequential codec.
+    /// v1.1 baseline with this many threads; 1 is sequential.
     Trit(usize),
+    TritFast(usize),
     TritSsm,
     Zstd(i32),
     Xz(u32),
@@ -149,6 +150,8 @@ impl Codec {
         match self {
             Self::Trit(1) => "trit".into(),
             Self::Trit(threads) => format!("trit --threads {threads}"),
+            Self::TritFast(1) => "trit-fast".into(),
+            Self::TritFast(threads) => format!("trit-fast --threads {threads}"),
             Self::TritSsm => "trit SSM (CPU smoke)".into(),
             Self::Zstd(3) => "zstd -3".into(),
             Self::Zstd(_) => "zstd -19".into(),
@@ -165,6 +168,16 @@ impl Codec {
                     input,
                     &mut out,
                     trit_core::DEFAULT_CHUNK_LOG2,
+                    threads,
+                )?;
+                Ok(out)
+            }
+            Self::TritFast(threads) => {
+                let mut out = Vec::new();
+                trit_core::compress_fast_with_threads(
+                    input,
+                    &mut out,
+                    trit_core::DEFAULT_FAST_CHUNK_LOG2,
                     threads,
                 )?;
                 Ok(out)
@@ -195,7 +208,9 @@ impl Codec {
     fn decompress(self, input: &[u8], smoke: &trit_core::SsmWeights) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
         match self {
-            Self::Trit(threads) => trit_core::decompress_with_threads(input, &mut out, threads)?,
+            Self::Trit(threads) | Self::TritFast(threads) => {
+                trit_core::decompress_with_threads(input, &mut out, threads)?;
+            }
             Self::TritSsm => trit_core::decompress_with_weights(input, &mut out, 1, Some(smoke))?,
             Self::Zstd(_) => return zstd::stream::decode_all(input),
             Self::Zpaq(_) => return trit_bench_zpaq::decompress(input),
@@ -273,7 +288,7 @@ impl Report {
 
 /// Warm up once, then independently median compression and decompression times.
 /// Totals sum per-file medians; MB/s uses decimal MB of original data.
-/// `threads` above 1 adds a multi-threaded trit row set.
+/// `threads` above 1 adds multi-threaded rows for the fast and baseline codecs.
 pub fn benchmark(samples: &[Sample], runs: usize, threads: usize) -> io::Result<Report> {
     if runs == 0 {
         return Err(io::Error::new(
@@ -285,15 +300,18 @@ pub fn benchmark(samples: &[Sample], runs: usize, threads: usize) -> io::Result<
         markdown: "| File | Codec | Original bytes | Compressed bytes | Ratio (compressed/original) | Compress MB/s | Decompress MB/s |\n| --- | --- | ---: | ---: | ---: | ---: | ---: |\n".into(),
         csv: "file,codec,original_bytes,compressed_bytes,ratio_compressed_over_original,compress_MB_s,decompress_MB_s\n".into(),
     };
-    let threaded = (threads > 1).then_some(Codec::Trit(threads));
-    let codecs = [Codec::Trit(1)].into_iter().chain(threaded).chain([
-        Codec::TritSsm,
-        Codec::Zstd(3),
-        Codec::Zstd(19),
-        Codec::Xz(6),
-        Codec::Xz(9),
-        Codec::Zpaq("5"),
-    ]);
+    let threaded = (threads > 1).then_some([Codec::Trit(threads), Codec::TritFast(threads)]);
+    let codecs = [Codec::Trit(1), Codec::TritFast(1)]
+        .into_iter()
+        .chain(threaded.into_iter().flatten())
+        .chain([
+            Codec::TritSsm,
+            Codec::Zstd(3),
+            Codec::Zstd(19),
+            Codec::Xz(6),
+            Codec::Xz(9),
+            Codec::Zpaq("5"),
+        ]);
     let smoke = smoke_weights()?;
     for codec in codecs {
         let (mut raw, mut packed, mut enc_total, mut dec_total) =
@@ -343,18 +361,23 @@ mod tests {
     #[test]
     fn generated_round_trips_and_reports() {
         let report = benchmark(&fixtures(4096), 1, 1).unwrap();
-        assert_eq!(report.markdown.lines().count(), 51);
-        assert_eq!(report.csv.lines().count(), 50);
-        assert_eq!(report.markdown.matches("| TOTAL |").count(), 7);
-        assert_eq!(report.markdown.matches("| N/A |").count(), 7);
+        assert_eq!(report.markdown.lines().count(), 58);
+        assert_eq!(report.csv.lines().count(), 57);
+        assert_eq!(report.markdown.matches("| TOTAL |").count(), 8);
+        assert_eq!(report.markdown.matches("| N/A |").count(), 8);
+        assert_eq!(report.markdown.matches("| trit-fast |").count(), 7);
         assert_eq!(report.markdown.matches("| zpaq -m5 |").count(), 7);
         assert_eq!(
             report.markdown.matches("| trit SSM (CPU smoke) |").count(),
             7
         );
         let report = benchmark(&fixtures(4096), 1, 3).unwrap();
-        assert_eq!(report.markdown.matches("| TOTAL |").count(), 8);
+        assert_eq!(report.markdown.matches("| TOTAL |").count(), 10);
         assert_eq!(report.markdown.matches("| trit --threads 3 |").count(), 7);
+        assert_eq!(
+            report.markdown.matches("| trit-fast --threads 3 |").count(),
+            7
+        );
         assert!(report.csv.contains("ratio_compressed_over_original"));
     }
     #[test]
@@ -374,7 +397,12 @@ mod tests {
             data: multi_chunk(1 << 12),
         }];
         let report = benchmark(&samples, 1, 1).unwrap();
-        assert_eq!(report.markdown.matches(MULTI_CHUNK_NAME).count(), 5);
+        assert_eq!(report.markdown.matches(MULTI_CHUNK_NAME).count(), 6);
+        assert!(
+            report
+                .markdown
+                .contains("| generated/multi-chunk-32m | trit-fast |")
+        );
         assert!(report.markdown.contains("| TOTAL | zpaq -m5 | 0 | 0 |"));
         assert!(
             report
@@ -385,13 +413,15 @@ mod tests {
 
     #[test]
     fn empty_and_errors() {
-        assert_eq!(benchmark(&[], 1, 1).unwrap().markdown.lines().count(), 9);
+        assert_eq!(benchmark(&[], 1, 1).unwrap().markdown.lines().count(), 10);
         assert!(benchmark(&[], 0, 1).is_err());
         assert!(verify(b"a", b"b").is_err());
         let smoke = smoke_weights().unwrap();
         for codec in [
             Codec::Trit(1),
             Codec::Trit(2),
+            Codec::TritFast(1),
+            Codec::TritFast(2),
             Codec::TritSsm,
             Codec::Zstd(3),
             Codec::Xz(6),

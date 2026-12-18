@@ -2,7 +2,7 @@ use std::{fs, time::Instant};
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use tempfile::tempdir;
-use trit_core::{DEFAULT_CHUNK_LOG2, compress, decompress};
+use trit_core::{DEFAULT_CHUNK_LOG2, DEFAULT_FAST_CHUNK_LOG2, compress, decompress};
 
 const CHUNK_SIZE: usize = 1 << DEFAULT_CHUNK_LOG2;
 const HEADER_LEN: usize = 46;
@@ -51,7 +51,8 @@ fn multi_chunk_archives_are_bit_identical_across_thread_counts() {
     let started = Instant::now();
     let dir = tempdir().unwrap();
     let source = dir.path().join("source");
-    let raw = mixed_bytes(CHUNK_SIZE + 1);
+    let chunk_size = 1 << DEFAULT_FAST_CHUNK_LOG2;
+    let raw = mixed_bytes(chunk_size + 1);
     fs::write(&source, &raw).unwrap();
     std::thread::scope(|scope| {
         for threads in ["1", "4", "8"] {
@@ -87,10 +88,10 @@ fn multi_chunk_archives_are_bit_identical_across_thread_counts() {
     for threads in ["1", "4", "8"] {
         let archive = dir.path().join(format!("{threads}.trit"));
         let encoded = fs::read(&archive).unwrap();
-        assert_eq!(encoded[8], DEFAULT_CHUNK_LOG2);
+        assert_eq!(encoded[8], DEFAULT_FAST_CHUNK_LOG2);
         let first_payload_len = u32::from_be_bytes(encoded[51..55].try_into().unwrap()) as usize;
         let second_chunk = HEADER_LEN + CHUNK_FIELDS_LEN + first_payload_len;
-        assert_eq!(&encoded[46..50], &(CHUNK_SIZE as u32).to_be_bytes());
+        assert_eq!(&encoded[46..50], &(chunk_size as u32).to_be_bytes());
         assert_eq!(
             &encoded[second_chunk..second_chunk + 4],
             &1u32.to_be_bytes()
