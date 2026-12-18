@@ -126,7 +126,7 @@ jobs:
         run: |
           assets=(dist/*.tar.gz dist/*.sha256 Formula/trit.rb)
           if gh release view "$TAG" > /dev/null; then
-            gh release upload "$TAG" "${assets[@]}"
+            gh release upload "$TAG" "${assets[@]}" --clobber
           else
             gh release create "$TAG" "${assets[@]}" --verify-tag --generate-notes
           fi
