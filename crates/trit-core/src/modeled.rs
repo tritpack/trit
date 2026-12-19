@@ -12,8 +12,37 @@ pub(crate) struct Pipeline<P> {
     order0: Order0,
     order2: Order2,
     byte: ByteToBit<P>,
+    blend: Blend,
+}
+
+struct Blend {
     matches: HashMatchModel,
     mixer: Mixer<4>,
+}
+
+impl Blend {
+    fn new(matches: HashMatchModel) -> Self {
+        Self {
+            matches,
+            mixer: Mixer::new(MIXER_CONTEXTS, DEFAULT_LEARNING_RATE),
+        }
+    }
+
+    #[inline]
+    fn predict(&mut self, ctx: &BitCtx, [order0, order2, order1]: [u16; 3]) -> (u16, usize) {
+        let context = mixer_context(ctx.bits_seen, self.matches.match_len());
+        self.mixer.set_context(context);
+        let p1 = self
+            .mixer
+            .mix_probs([order0, order2, order1, self.matches.p1(ctx)]);
+        (p1, context)
+    }
+
+    #[inline]
+    fn update(&mut self, bit: bool) {
+        self.mixer.update(bit);
+        self.matches.update(bit);
+    }
 }
 
 impl<P: BytePredictor> Pipeline<P> {
@@ -26,8 +55,7 @@ impl<P: BytePredictor> Pipeline<P> {
             order0: Order0::new(),
             order2,
             byte: ByteToBit::new(predictor),
-            matches,
-            mixer: Mixer::new(MIXER_CONTEXTS, DEFAULT_LEARNING_RATE),
+            blend: Blend::new(matches),
         }
     }
 
@@ -35,8 +63,8 @@ impl<P: BytePredictor> Pipeline<P> {
         self.order0.reset();
         self.order2.reset();
         self.byte.reset();
-        self.matches.reset();
-        self.mixer.reset();
+        self.blend.matches.reset();
+        self.blend.mixer.reset();
     }
 
     fn step<E>(
@@ -44,22 +72,24 @@ impl<P: BytePredictor> Pipeline<P> {
         ctx: &BitCtx,
         code: impl FnOnce(u16, u16, usize) -> Result<bool, E>,
     ) -> Result<bool, E> {
-        let context = mixer_context(ctx.bits_seen, self.matches.match_len());
-        self.mixer.set_context(context);
-        let byte = self.byte.p1(ctx);
-        let p1 = self.mixer.mix_probs([
-            self.order0.p1(ctx),
-            self.order2.p1(ctx),
-            byte,
-            self.matches.p1(ctx),
-        ]);
-        let bit = code(p1, byte, context)?;
-        self.mixer.update(bit);
+        let probs = self.predictors(ctx);
+        let (p1, context) = self.blend.predict(ctx, probs);
+        let bit = code(p1, probs[2], context)?;
+        self.update(bit);
+        Ok(bit)
+    }
+
+    #[inline]
+    fn predictors(&mut self, ctx: &BitCtx) -> [u16; 3] {
+        [self.order0.p1(ctx), self.order2.p1(ctx), self.byte.p1(ctx)]
+    }
+
+    #[inline]
+    fn update(&mut self, bit: bool) {
         self.order0.update(bit);
         self.order2.update(bit);
         self.byte.update(bit);
-        self.matches.update(bit);
-        Ok(bit)
+        self.blend.update(bit);
     }
 
     pub(crate) fn encode(&mut self, raw: &[u8], probabilities: &mut Vec<u16>) -> Vec<u8> {
@@ -89,10 +119,20 @@ impl<P: BytePredictor> Pipeline<P> {
 
     fn encode_packed(&mut self, raw: &[u8], limit: usize) -> Option<Vec<u8>> {
         let mut probabilities = Vec::with_capacity(raw.len());
-        for (byte_index, &byte) in raw.iter().enumerate() {
+        self.append_probabilities(raw, 0, &mut probabilities);
+        encode_packed(raw, &probabilities, limit)
+    }
+
+    fn append_probabilities(
+        &mut self,
+        raw: &[u8],
+        offset: usize,
+        probabilities: &mut Vec<PackedByte>,
+    ) {
+        for (i, &byte) in raw.iter().enumerate() {
             probabilities.push(PackedByte::new(|bits_seen| {
                 let ctx = BitCtx {
-                    byte_index,
+                    byte_index: offset + i,
                     bits_seen,
                     prefix: (u16::from(byte) >> (8 - bits_seen)) as u8,
                 };
@@ -105,7 +145,6 @@ impl<P: BytePredictor> Pipeline<P> {
                 probability
             }));
         }
-        encode_packed(raw, &probabilities, limit)
     }
 
     pub(crate) fn decode(&mut self, payload: &[u8], raw: &mut [u8]) -> io::Result<()> {
@@ -159,7 +198,7 @@ impl<P: BytePredictor> FastPipeline<P> {
     }
 
     fn start_byte(&mut self, baseline: &Pipeline<Order1>) -> bool {
-        let len = baseline.matches.match_len();
+        let len = baseline.blend.matches.match_len();
         let neural = len < SSM_MATCH_SKIP && self.phase == 0;
         if len < SSM_MATCH_SKIP {
             self.phase = (self.phase + 1) % SSM_STRIDE;
@@ -174,27 +213,38 @@ impl<P: BytePredictor> FastPipeline<P> {
         neural: bool,
         code: impl FnOnce(u16, u16) -> Result<bool, E>,
     ) -> Result<bool, E> {
-        let bit = baseline.step(ctx, |base, order1, context| {
-            let offset = ((usize::from(base >> 8) << 4) | usize::from(order1 >> 8))
-                * MIXER_CONTEXTS
-                + context;
-            let anchor = NEUTRAL_BUCKET * APM_CONTEXTS + offset;
-            let mut prob = self.apm[anchor].p1();
-            let neural_index = neural
-                .then(|| usize::from(self.neural.p1(ctx) >> 8))
-                .filter(|&bucket| bucket != NEUTRAL_BUCKET)
-                .map(|bucket| bucket * APM_CONTEXTS + offset);
-            if let Some(index) = neural_index {
-                prob = (7 * prob + self.apm[index].p1() + 4) / 8;
-            }
-            let p1 = (base + prob).div_ceil(2);
-            let bit = code(p1, base)?;
-            self.apm[anchor].update(bit, 30);
-            if let Some(index) = neural_index {
-                self.apm[index].update(bit, 30);
-            }
-            Ok(bit)
-        })?;
+        baseline.step(ctx, |base, order1, context| {
+            self.code_bit(ctx, neural, base, order1, context, code)
+        })
+    }
+
+    #[inline]
+    fn code_bit<E>(
+        &mut self,
+        ctx: &BitCtx,
+        neural: bool,
+        base: u16,
+        order1: u16,
+        context: usize,
+        code: impl FnOnce(u16, u16) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        let offset =
+            ((usize::from(base >> 8) << 4) | usize::from(order1 >> 8)) * MIXER_CONTEXTS + context;
+        let anchor = NEUTRAL_BUCKET * APM_CONTEXTS + offset;
+        let mut prob = self.apm[anchor].p1();
+        let neural_index = neural
+            .then(|| usize::from(self.neural.p1(ctx) >> 8))
+            .filter(|&bucket| bucket != NEUTRAL_BUCKET)
+            .map(|bucket| bucket * APM_CONTEXTS + offset);
+        if let Some(index) = neural_index {
+            prob = (7 * prob + self.apm[index].p1() + 4) / 8;
+        }
+        let p1 = (base + prob).div_ceil(2);
+        let bit = code(p1, base)?;
+        self.apm[anchor].update(bit, 30);
+        if let Some(index) = neural_index {
+            self.apm[index].update(bit, 30);
+        }
         if neural {
             self.neural.update(bit);
         }
@@ -378,6 +428,9 @@ pub(crate) fn encode_batch_independently(
     weights: &crate::SsmWeights,
     raw: &[u8],
 ) -> (Option<Vec<u8>>, Vec<u8>) {
+    if raw.len() >= 1 << 16 {
+        return encode_batch_sharing_prefix(weights, raw);
+    }
     let encoded = {
         let mut baseline = batch_baseline(best_order2(raw.len()));
         let mut fast = FastPipeline::new(trit_ssm::TernarySsm::new(weights.clone()));
@@ -385,32 +438,123 @@ pub(crate) fn encode_batch_independently(
         let mut tail = raw;
         std::array::from_fn(|i| {
             let lane = tail.split_off(..stream_len(raw.len(), i)).unwrap();
-            fast.reset(&mut baseline);
-            probabilities.clear();
-            for (byte_index, &byte) in lane.iter().enumerate() {
-                let neural = fast.start_byte(&baseline);
-                probabilities.push(PackedByte::new(|bits_seen| {
-                    let ctx = BitCtx {
-                        byte_index,
-                        bits_seen,
-                        prefix: (u16::from(byte) >> (8 - bits_seen)) as u8,
-                    };
-                    let mut probability = 0;
-                    fast.step(&mut baseline, &ctx, neural, |p1, _| {
-                        probability = p1;
-                        Ok::<_, std::convert::Infallible>(byte & (0x80 >> bits_seen) != 0)
-                    })
-                    .unwrap();
-                    probability
-                }));
-            }
-            encode_packed(lane, &probabilities, usize::MAX).unwrap()
+            encode_independent_lane(
+                &mut fast,
+                &mut baseline,
+                lane,
+                &mut probabilities,
+                usize::MAX,
+            )
+            .unwrap()
         })
     };
     finish_batch(raw, encoded)
 }
 
+fn encode_independent_lane(
+    fast: &mut FastPipeline<trit_ssm::TernarySsm>,
+    baseline: &mut Pipeline<Order1>,
+    lane: &[u8],
+    probabilities: &mut Vec<PackedByte>,
+    limit: usize,
+) -> Option<Vec<u8>> {
+    if limit < 4 {
+        return None;
+    }
+    fast.reset(baseline);
+    probabilities.clear();
+    for (byte_index, &byte) in lane.iter().enumerate() {
+        let neural = fast.start_byte(baseline);
+        probabilities.push(PackedByte::new(|bits_seen| {
+            let ctx = BitCtx {
+                byte_index,
+                bits_seen,
+                prefix: (u16::from(byte) >> (8 - bits_seen)) as u8,
+            };
+            let mut probability = 0;
+            fast.step(baseline, &ctx, neural, |p1, _| {
+                probability = p1;
+                Ok::<_, std::convert::Infallible>(byte & (0x80 >> bits_seen) != 0)
+            })
+            .unwrap();
+            probability
+        }));
+    }
+    encode_packed(lane, probabilities, limit)
+}
+
+fn encode_batch_sharing_prefix(
+    weights: &crate::SsmWeights,
+    raw: &[u8],
+) -> (Option<Vec<u8>>, Vec<u8>) {
+    let prefix_len = stream_len(raw.len(), 0);
+    let (prefix, mut tail) = raw.split_at(prefix_len);
+    let mut shared = batch_baseline(best_order2(raw.len()));
+    let mut fast = FastPipeline::new(trit_ssm::TernarySsm::new(weights.clone()));
+    let mut fallback = Blend::new(HashMatchModel::new());
+    let mut fallback_probs = Vec::with_capacity(raw.len());
+    let mut probabilities = Vec::with_capacity(prefix_len);
+    // both candidates start at byte zero, but their match tables and mixers differ.
+    for (byte_index, &byte) in prefix.iter().enumerate() {
+        let neural = fast.start_byte(&shared);
+        let mut fallback_byte = [0; 8];
+        probabilities.push(PackedByte::new(|bits_seen| {
+            let ctx = BitCtx {
+                byte_index,
+                bits_seen,
+                prefix: (u16::from(byte) >> (8 - bits_seen)) as u8,
+            };
+            let bit = byte & (0x80 >> bits_seen) != 0;
+            let probs = shared.predictors(&ctx);
+            let (base, context) = shared.blend.predict(&ctx, probs);
+            let (ordinary, _) = fallback.predict(&ctx, probs);
+            fallback_byte[usize::from(bits_seen)] = ordinary;
+            let mut probability = 0;
+            fast.code_bit(&ctx, neural, base, probs[2], context, |p1, _| {
+                probability = p1;
+                Ok::<_, std::convert::Infallible>(bit)
+            })
+            .unwrap();
+            fallback.update(bit);
+            shared.update(bit);
+            probability
+        }));
+        fallback_probs.push(PackedByte::new(|bit| fallback_byte[usize::from(bit)]));
+    }
+    let first = encode_packed(prefix, &probabilities, usize::MAX).unwrap();
+    drop(probabilities);
+    let batch_blend = std::mem::replace(&mut shared.blend, fallback);
+    shared.append_probabilities(tail, prefix_len, &mut fallback_probs);
+    let baseline = encode_packed(raw, &fallback_probs, raw.len().saturating_sub(1));
+    drop(fallback_probs);
+    shared.blend = batch_blend;
+    let mut size = 12 + first.len();
+    let mut encoded = [first, Vec::new(), Vec::new(), Vec::new()];
+    let mut probabilities = Vec::with_capacity(prefix_len);
+    for (i, output) in encoded.iter_mut().enumerate().skip(1) {
+        let lane = tail.split_off(..stream_len(raw.len(), i)).unwrap();
+        // each remaining lane needs at least its four-byte state, and fallback wins ties.
+        let limit = baseline.as_ref().map_or(usize::MAX, |base| {
+            base.len().saturating_sub(size + 4 * (3 - i) + 1)
+        });
+        let Some(payload) =
+            encode_independent_lane(&mut fast, &mut shared, lane, &mut probabilities, limit)
+        else {
+            return (baseline, Vec::new());
+        };
+        size += payload.len();
+        *output = payload;
+    }
+    (None, assemble_batch(encoded))
+}
+
 fn finish_batch(raw: &[u8], encoded: [Vec<u8>; 4]) -> (Option<Vec<u8>>, Vec<u8>) {
+    let payload = assemble_batch(encoded);
+    let limit = payload.len().min(raw.len().saturating_sub(1));
+    (encode_best_baseline(raw, limit), payload)
+}
+
+fn assemble_batch(encoded: [Vec<u8>; 4]) -> Vec<u8> {
     let mut payload = Vec::with_capacity(12 + encoded.iter().map(Vec::len).sum::<usize>());
     for lane in &encoded[..3] {
         payload.extend_from_slice(&(lane.len() as u32).to_be_bytes());
@@ -418,8 +562,7 @@ fn finish_batch(raw: &[u8], encoded: [Vec<u8>; 4]) -> (Option<Vec<u8>>, Vec<u8>)
     for lane in encoded {
         payload.extend(lane);
     }
-    let limit = payload.len().min(raw.len().saturating_sub(1));
-    (encode_best_baseline(raw, limit), payload)
+    payload
 }
 
 pub(crate) fn decode_batch_independently(
@@ -668,6 +811,9 @@ mod tests {
                 (expected.len() < input.len() && expected.len() <= encoded.len())
                     .then_some(&expected)
             );
+            let shared = encode_batch_sharing_prefix(&model, input);
+            assert_eq!(shared.0, base);
+            assert_eq!(shared.1, if base.is_some() { &[][..] } else { &encoded });
             assert_eq!(
                 encode_batch_independently(&model, input),
                 (base, encoded.clone())
