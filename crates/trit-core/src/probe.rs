@@ -64,13 +64,13 @@ mod tests {
     }
 
     #[test]
-    fn incompressible_chunk_does_not_initialize_either_ssm() {
+    fn incompressible_chunk_does_not_initialize_ssm() {
         let weights = fast_weights().unwrap();
         let mut lane = Lane::default();
         let raw = random_prefix();
-        let fallback = lane.encode(&raw, None);
-        for mode in [SsmMode::Full, SsmMode::Fast] {
-            assert_eq!(lane.encode(&raw, Some((mode, weights))), fallback);
+        let fallback = lane.encode(&raw, None, None);
+        for mode in [SsmMode::Full, SsmMode::Fast, SsmMode::Batch] {
+            assert_eq!(lane.encode(&raw, Some((mode, weights)), None), fallback);
         }
         assert!(lane.ssm.is_none());
         assert!(lane.fast_ssm.is_none());

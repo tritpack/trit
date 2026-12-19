@@ -14,6 +14,7 @@ const TINY: &[u8] = include_bytes!("../../trit-ssm/tests/data/tiny.tssm");
 const SMOKE: &[u8] = include_bytes!("../../trit-bench/data/cpu-smoke.tssm");
 const HEADER_LEN: usize = 46;
 const SSM_WINNER: &[u8] = b"# .trit format, version 1.2\n\nAll framing integers are unsigned a";
+const V14_RECORDS: &[u8] = include_bytes!("v14-records.trit");
 
 #[test]
 fn embedded_weights_have_pinned_hash() {
@@ -58,6 +59,9 @@ fn fast_best_round_trips_empty_random_repetitive_and_text() {
     let [(_, empty), _, (_, random), _, (_, repeat), (_, text)] = fixtures::samples();
     for (name, raw) in [
         ("empty", empty),
+        ("one byte", vec![0xff]),
+        ("two bytes", vec![0xff, 0]),
+        ("three bytes", vec![0xff, 0, 0]),
         ("random", random[..4096].to_vec()),
         ("repetitive", repeat[..4096].to_vec()),
         ("text", text),
@@ -103,17 +107,13 @@ fn incompressible_chunks_use_the_ordinary_fallback() {
 fn fast_mode_requires_its_header_and_matching_weights() {
     let raw = fixtures::fast_ssm_records();
     let raw = raw.as_bytes();
-    let mut archive = Vec::new();
-    compress_best(raw, &mut archive, 14, 1).unwrap();
+    let archive = V14_RECORDS.to_vec();
     assert_eq!(&archive[..10], b"TRIT\x01\x04\x00\x04\x0e\x01");
     assert_eq!(modes(&archive[HEADER_LEN..]), [4, 4, 1]);
     assert_eq!(
         format!("{:x}", Sha256::digest(&archive)),
         "c5509d26ff6dbae044da47c0c738c74e0e25c61395a5dd7c5c77e74348aa2aa5"
     );
-    let mut parallel = Vec::new();
-    compress_best(raw, &mut parallel, 14, 4).unwrap();
-    assert_eq!(parallel, archive);
     let mut restored = Vec::new();
     decompress_with_bundled_weights(archive.as_slice(), &mut restored, 4, None).unwrap();
     assert_eq!(restored, raw);
@@ -153,6 +153,71 @@ fn fast_mode_requires_its_header_and_matching_weights() {
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert!(err.to_string().contains(reason), "{err}");
     }
+}
+
+#[test]
+fn batched_mode_round_trips_and_enforces_framing() {
+    let raw = fixtures::batched_ssm_records();
+    let raw = raw.as_slice();
+    let mut archive = Vec::new();
+    compress_best(raw, &mut archive, 15, 1).unwrap();
+    let mut parallel = Vec::new();
+    compress_best(raw, &mut parallel, 15, 4).unwrap();
+    assert_eq!(archive, parallel);
+    assert_eq!(&archive[..10], b"TRIT\x01\x05\x00\x08\x0f\x01");
+    assert_eq!(archive[50], 5);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&archive)),
+        "3b0f647fd8b077d2ff6f3bda000565cfe50108f78d30a98dcf48371847b2a7f4"
+    );
+    for threads in [1, 4] {
+        let mut restored = Vec::new();
+        decompress_with_bundled_weights(archive.as_slice(), &mut restored, threads, None).unwrap();
+        assert_eq!(restored, raw);
+    }
+    let multi = raw.repeat(2);
+    let mut single = Vec::new();
+    let mut parallel = Vec::new();
+    compress_best(multi.as_slice(), &mut single, 15, 1).unwrap();
+    compress_best(multi.as_slice(), &mut parallel, 15, 4).unwrap();
+    assert_eq!(modes(&single[HEADER_LEN..]), [5, 5]);
+    assert_eq!(single, parallel);
+    let mut restored = Vec::new();
+    decompress_with_bundled_weights(single.as_slice(), &mut restored, 4, None).unwrap();
+    assert_eq!(restored, multi);
+
+    let across_batches = raw.repeat(5);
+    let mut parallel = Vec::new();
+    compress_best(across_batches.as_slice(), &mut parallel, 15, 8).unwrap();
+    assert_eq!(modes(&parallel[HEADER_LEN..]), [5; 5]);
+    let mut restored = Vec::new();
+    decompress_with_bundled_weights(parallel.as_slice(), &mut restored, 8, None).unwrap();
+    assert_eq!(restored, across_batches);
+
+    for (offset, value, reason) in [
+        (7, 4, "flags"),
+        (50, 4, "chunk mode"),
+        (59, 0xff, "stream lengths"),
+    ] {
+        let mut corrupt = archive.clone();
+        corrupt[offset] = value;
+        let crc = crc32c(&corrupt[..42]);
+        corrupt[42..46].copy_from_slice(&crc.to_be_bytes());
+        let err =
+            decompress_with_bundled_weights(corrupt.as_slice(), io::sink(), 1, None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+    let mut wrong_version = archive.clone();
+    wrong_version[5..8].copy_from_slice(&[4, 0, 4]);
+    let crc = crc32c(&wrong_version[..42]);
+    wrong_version[42..46].copy_from_slice(&crc.to_be_bytes());
+    let err =
+        decompress_with_bundled_weights(wrong_version.as_slice(), io::sink(), 1, None).unwrap_err();
+    assert!(
+        err.to_string().contains("requires a version 1.5 header"),
+        "{err}"
+    );
 }
 
 #[test]

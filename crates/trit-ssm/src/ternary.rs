@@ -199,6 +199,11 @@ impl TernaryMatrix {
         &self.weights
     }
 
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn wide_weights(&self) -> &[i16] {
+        &self.wide
+    }
+
     /// Reference kernel: walks the packed codes and adds, subtracts or skips.
     ///
     /// Panics unless `u.len() == cols` and `y.len() == rows`.
