@@ -239,7 +239,7 @@ fn compress_inner(
 
     let mut header_written = ssm.is_none();
     let batch_weights = ssm
-        .filter(|(mode, _)| matches!(mode, SsmMode::Batch))
+        .filter(|(mode, _)| matches!(mode, SsmMode::Batch) && !use_independent_batch())
         .map(|(_, weights)| BatchedSsmWeights::new(weights.clone()));
     if header_written {
         write_header(&mut output, chunk_log2, None)?;
@@ -423,7 +423,7 @@ fn decompress_inner(
             .is_some_and(|(_, hash)| hash == weights.weights_hash())
     });
     let mut workers = Workers::new(threads)?;
-    let independent_batch = batch_decode_independently();
+    let independent_batch = use_independent_batch();
     let batch_weights = matching_weights
         .filter(|_| !independent_batch && matches!(header.ssm, Some((SsmMode::Batch, _))))
         .map(|weights| BatchedSsmWeights::new(weights.clone()));
@@ -491,7 +491,7 @@ fn decompress_inner(
     }
 }
 
-fn batch_decode_independently() -> bool {
+fn use_independent_batch() -> bool {
     // the single-stream avx2 kernel can reuse one set of adaptive tables.
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
@@ -619,15 +619,17 @@ impl Lane {
         options: Option<(SsmMode, &SsmWeights)>,
         batch_weights: Option<&BatchedSsmWeights>,
     ) -> (u8, Vec<u8>) {
-        if matches!(options, Some((SsmMode::Batch, _))) {
+        if let Some((SsmMode::Batch, weights)) = options {
             if raw.len() <= modeled::BatchPipeline::MIN_PAYLOAD_LEN
                 || probe::likely_incompressible(raw)
             {
                 return modeled::encode_best_baseline(raw, raw.len().saturating_sub(1))
                     .map_or_else(|| (STORED, Vec::new()), |payload| (MODELED, payload));
             }
-            let (baseline, batched) =
-                modeled::BatchPipeline::new(batch_weights.unwrap(), raw.len()).encode(raw);
+            let (baseline, batched) = match batch_weights {
+                Some(weights) => modeled::BatchPipeline::new(weights, raw.len()).encode(raw),
+                None => modeled::encode_batch_independently(weights, raw),
+            };
             return if let Some(baseline) = baseline {
                 (MODELED, baseline)
             } else if batched.len() < raw.len() {

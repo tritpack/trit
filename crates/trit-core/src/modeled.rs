@@ -374,6 +374,54 @@ fn batch_baseline(order2: Order2) -> Pipeline<Order1> {
     )
 }
 
+pub(crate) fn encode_batch_independently(
+    weights: &crate::SsmWeights,
+    raw: &[u8],
+) -> (Option<Vec<u8>>, Vec<u8>) {
+    let encoded = {
+        let mut baseline = batch_baseline(best_order2(raw.len()));
+        let mut fast = FastPipeline::new(trit_ssm::TernarySsm::new(weights.clone()));
+        let mut probabilities = Vec::with_capacity(stream_len(raw.len(), 0));
+        let mut tail = raw;
+        std::array::from_fn(|i| {
+            let lane = tail.split_off(..stream_len(raw.len(), i)).unwrap();
+            fast.reset(&mut baseline);
+            probabilities.clear();
+            for (byte_index, &byte) in lane.iter().enumerate() {
+                let neural = fast.start_byte(&baseline);
+                probabilities.push(PackedByte::new(|bits_seen| {
+                    let ctx = BitCtx {
+                        byte_index,
+                        bits_seen,
+                        prefix: (u16::from(byte) >> (8 - bits_seen)) as u8,
+                    };
+                    let mut probability = 0;
+                    fast.step(&mut baseline, &ctx, neural, |p1, _| {
+                        probability = p1;
+                        Ok::<_, std::convert::Infallible>(byte & (0x80 >> bits_seen) != 0)
+                    })
+                    .unwrap();
+                    probability
+                }));
+            }
+            encode_packed(lane, &probabilities, usize::MAX).unwrap()
+        })
+    };
+    finish_batch(raw, encoded)
+}
+
+fn finish_batch(raw: &[u8], encoded: [Vec<u8>; 4]) -> (Option<Vec<u8>>, Vec<u8>) {
+    let mut payload = Vec::with_capacity(12 + encoded.iter().map(Vec::len).sum::<usize>());
+    for lane in &encoded[..3] {
+        payload.extend_from_slice(&(lane.len() as u32).to_be_bytes());
+    }
+    for lane in encoded {
+        payload.extend(lane);
+    }
+    let limit = payload.len().min(raw.len().saturating_sub(1));
+    (encode_best_baseline(raw, limit), payload)
+}
+
 pub(crate) fn decode_batch_independently(
     weights: &crate::SsmWeights,
     payload: &[u8],
@@ -429,16 +477,7 @@ impl<'a> BatchPipeline<'a> {
         let mut inputs = inputs.into_iter();
         let encoded = probabilities
             .map(|probs| encode_packed(inputs.next().unwrap(), &probs, usize::MAX).unwrap());
-        let mut payload = Vec::with_capacity(12 + encoded.iter().map(Vec::len).sum::<usize>());
-        for lane in &encoded[..3] {
-            payload.extend_from_slice(&(lane.len() as u32).to_be_bytes());
-        }
-        for lane in encoded {
-            payload.extend(lane);
-        }
-        let limit = payload.len().min(raw.len().saturating_sub(1));
-        let baseline = encode_best_baseline(raw, limit);
-        (baseline, payload)
+        finish_batch(raw, encoded)
     }
 
     pub(crate) fn decode(mut self, payload: &[u8], mut raw: &mut [u8]) -> io::Result<()> {
@@ -628,6 +667,10 @@ mod tests {
                 base.as_ref(),
                 (expected.len() < input.len() && expected.len() <= encoded.len())
                     .then_some(&expected)
+            );
+            assert_eq!(
+                encode_batch_independently(&model, input),
+                (base, encoded.clone())
             );
             let mut decoded = vec![0; len];
             BatchPipeline::new(&weights, len)
