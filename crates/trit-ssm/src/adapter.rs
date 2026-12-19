@@ -72,6 +72,7 @@ impl<P: BytePredictor> ByteToBit<P> {
 }
 
 impl<P: BytePredictor> BitModel for ByteToBit<P> {
+    #[inline]
     fn p1(&mut self, ctx: &BitCtx) -> u16 {
         debug_assert_eq!(
             (1u32 << ctx.bits_seen) | u32::from(ctx.prefix),

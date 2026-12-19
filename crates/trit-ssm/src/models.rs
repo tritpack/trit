@@ -237,11 +237,13 @@ impl Default for Order0 {
 }
 
 impl BitModel for Order0 {
+    #[inline]
     fn p1(&mut self, ctx: &BitCtx) -> u16 {
         self.history.check(ctx);
         self.counters[self.history.partial as usize].p1()
     }
 
+    #[inline]
     fn update(&mut self, bit: bool) {
         self.counters[self.history.partial as usize].update(bit, Self::LIMIT);
         self.history.push(bit);
@@ -347,6 +349,7 @@ impl Default for Order2 {
 }
 
 impl BitModel for Order2 {
+    #[inline]
     fn p1(&mut self, ctx: &BitCtx) -> u16 {
         self.history.check(ctx);
         let node = self.node();
@@ -365,6 +368,7 @@ impl BitModel for Order2 {
         .p1()
     }
 
+    #[inline]
     fn update(&mut self, bit: bool) {
         let node = self.node();
         match &mut self.counters {

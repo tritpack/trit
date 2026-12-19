@@ -106,7 +106,7 @@ impl<const N: usize> Mixer<N> {
     }
 
     /// Adds one 12-bit probability per input, then [`mix`](Self::mix)es them.
-    #[inline]
+    #[inline(always)]
     pub fn mix_probs(&mut self, probs: [u16; N]) -> u16 {
         assert_eq!(self.added, 0, "mixer inputs already added");
         self.inputs = probs.map(stretch);
@@ -115,7 +115,7 @@ impl<const N: usize> Mixer<N> {
     }
 
     /// Mixes the inputs added since the last update into a 12-bit `P(1)`.
-    #[inline]
+    #[inline(always)]
     pub fn mix(&mut self) -> u16 {
         assert_eq!(self.added, N, "missing mixer inputs");
         let weights = &self.weights[self.context];
@@ -133,12 +133,19 @@ impl<const N: usize> Mixer<N> {
     #[inline]
     pub fn update(&mut self, bit: bool) {
         let err = (i32::from(bit) << 12) - i32::from(self.pr);
-        let step = i64::from(err) * i64::from(self.learning_rate);
+        let step = err * self.learning_rate;
         let weights = &mut self.weights[self.context];
-        for (&x, w) in self.inputs.iter().zip(weights) {
-            // |delta| <= 2^19 and |w| <= 2^20, so the sum fits in an i32.
-            let delta = ((i64::from(x) * step + (1 << 13)) >> 14) as i32;
-            *w = (*w + delta).clamp(-WEIGHT_LIMIT, WEIGHT_LIMIT);
+        // the maximum magnitude including rounding is 2047 * 4095 * 256 + 8192.
+        if self.learning_rate <= 256 {
+            for (&x, w) in self.inputs.iter().zip(weights) {
+                let delta = (x * step + (1 << 13)) >> 14;
+                *w = (*w + delta).clamp(-WEIGHT_LIMIT, WEIGHT_LIMIT);
+            }
+        } else {
+            for (&x, w) in self.inputs.iter().zip(weights) {
+                let delta = ((i64::from(x) * i64::from(step) + (1 << 13)) >> 14) as i32;
+                *w = (*w + delta).clamp(-WEIGHT_LIMIT, WEIGHT_LIMIT);
+            }
         }
         self.added = 0;
     }
@@ -201,6 +208,23 @@ mod tests {
         m.set_context(1);
         m.add_prob(3000);
         assert!(m.mix() > 3500);
+    }
+
+    #[test]
+    fn update_matches_wide_arithmetic_across_learning_rates() {
+        for rate in [1, DEFAULT_LEARNING_RATE, 256, 257, 1024] {
+            for bit in [false, true] {
+                let mut mixer = Mixer::<4>::new(1, rate);
+                mixer.mix_probs([1, 4095, 4095, 4095]);
+                let err = (i64::from(bit) << 12) - i64::from(mixer.pr);
+                let expected = mixer.inputs.map(|x| {
+                    let delta = (i64::from(x) * err * i64::from(rate) + (1 << 13)) >> 14;
+                    (WEIGHT_ONE / 4 + delta as i32).clamp(-WEIGHT_LIMIT, WEIGHT_LIMIT)
+                });
+                mixer.update(bit);
+                assert_eq!(mixer.weights[0], expected);
+            }
+        }
     }
 
     #[test]

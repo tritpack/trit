@@ -20,12 +20,8 @@ pub trait MatchModel: BitModel {
 struct CopyMatch {
     next: usize,
     len: usize,
-}
-
-impl CopyMatch {
-    fn bucket(self) -> usize {
-        self.len.ilog2() as usize
-    }
+    byte: u8,
+    bucket: usize,
 }
 
 /// Matches a rolling suffix against the most recent position in its hash slot.
@@ -105,18 +101,22 @@ impl HashMatchModel {
         if let Some(active) = &mut self.active {
             active.next += 1;
             active.len += 1;
+            active.byte = self.history[active.next];
+            active.bucket = active.len.ilog2() as usize;
         } else if prev != 0
             && self.history[prev - self.min_len..prev] == self.history[end - self.min_len..end]
         {
             self.active = Some(CopyMatch {
                 next: prev,
                 len: self.min_len,
+                byte: self.history[prev],
+                bucket: self.min_len.ilog2() as usize,
             });
         }
     }
 
     fn predicted_bit(&self, active: CopyMatch) -> bool {
-        self.history[active.next] & (0x80 >> self.bits_seen) != 0
+        active.byte & (0x80 >> self.bits_seen) != 0
     }
 }
 
@@ -127,13 +127,14 @@ impl Default for HashMatchModel {
 }
 
 impl BitModel for HashMatchModel {
+    #[inline]
     fn p1(&mut self, ctx: &BitCtx) -> u16 {
         debug_assert_eq!(ctx.byte_index, self.history.len());
         debug_assert_eq!(ctx.bits_seen, self.bits_seen);
         let Some(active) = self.active else {
             return HALF;
         };
-        let confidence = self.confidence[active.bucket()];
+        let confidence = self.confidence[active.bucket];
         if self.predicted_bit(active) {
             confidence
         } else {
@@ -141,10 +142,11 @@ impl BitModel for HashMatchModel {
         }
     }
 
+    #[inline]
     fn update(&mut self, bit: bool) {
         if let Some(active) = self.active {
             let correct = bit == self.predicted_bit(active);
-            let confidence = &mut self.confidence[active.bucket()];
+            let confidence = &mut self.confidence[active.bucket];
             if correct {
                 *confidence =
                     (*confidence + (SCALE - *confidence).div_ceil(CONFIDENCE_RATE)).min(SCALE - 1);
