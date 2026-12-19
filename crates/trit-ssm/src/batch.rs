@@ -271,6 +271,22 @@ mod tests {
     use crate::{BytePredictor, TernarySsm};
 
     #[test]
+    fn recurrent_matches_scalar_at_narrow_and_wide_limits() {
+        let b = [[i16::MIN, i16::MAX, i16::MIN, i16::MAX]; 16];
+        let c = [[i16::MAX, i16::MIN, i16::MAX, i16::MIN]; 16];
+        let a = [32767, 32767, 1 << 15, 1];
+        let limit = crate::qmath::SAT30_MAX;
+        let native = Kernel::detect();
+        for dx in [[32768, -32768, 0, 1], [524288, -524288, 0, 1]] {
+            let mut want = [[-limit, -limit, limit, -limit]; 16];
+            let mut got = want;
+            let expected = Kernel::Scalar.recurrent(&mut want, &b, &c, a, dx);
+            assert_eq!(native.recurrent(&mut got, &b, &c, a, dx), expected);
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
     fn batch_matches_independent_streams_with_inactive_lanes() {
         let model = Tssm::parse(include_bytes!("../tests/data/tiny.tssm")).unwrap();
         let mut independent = std::array::from_fn::<_, 4, _>(|_| TernarySsm::new(model.clone()));

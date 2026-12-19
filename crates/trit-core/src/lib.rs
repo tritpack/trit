@@ -591,15 +591,24 @@ impl Lane {
 
     fn encode(&mut self, raw: &[u8], options: Option<(SsmMode, &SsmWeights)>) -> (u8, Vec<u8>) {
         let mut probabilities = std::mem::take(&mut self.probabilities);
-        let baseline = self.baseline().encode(raw, &mut probabilities);
-        let ssm = options.map(|(mode, weights)| {
-            let payload = match mode {
-                SsmMode::Full => self.ssm(weights).encode(raw, &mut probabilities),
-                SsmMode::Batch => self.batch_ssm(weights).encode(raw),
-                SsmMode::Fast => unreachable!("legacy fast SSM is decode-only"),
-            };
-            (mode.frame(), payload)
-        });
+        let (baseline, ssm) = match options {
+            Some((SsmMode::Batch, weights)) => {
+                let (baseline, batched) = self.batch_ssm(weights).encode(raw, &mut probabilities);
+                (baseline, Some((BATCH_SSM_MODELED, batched)))
+            }
+            options => {
+                let baseline = self.baseline().encode(raw, &mut probabilities);
+                let ssm = options.map(|(mode, weights)| {
+                    let payload = match mode {
+                        SsmMode::Full => self.ssm(weights).encode(raw, &mut probabilities),
+                        SsmMode::Batch => unreachable!("handled by the batched encoder"),
+                        SsmMode::Fast => unreachable!("legacy fast SSM is decode-only"),
+                    };
+                    (mode.frame(), payload)
+                });
+                (baseline, ssm)
+            }
+        };
         self.probabilities = probabilities;
         let mut best = (STORED, Vec::new());
         let mut best_len = raw.len();

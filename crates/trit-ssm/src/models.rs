@@ -59,6 +59,9 @@ impl BytePredictor for Order1 {
         const SHIFT: u32 = 34;
         let total = u64::from(total);
         let m = (SPARE << SHIFT).div_ceil(total);
+        if crate::kernels::order1(counts, &mut self.dist, m) {
+            return &self.dist;
+        }
         for (slot, &c) in self.dist.iter_mut().zip(counts) {
             *slot = 1 + ((u64::from(c) * m) >> SHIFT) as u16;
         }

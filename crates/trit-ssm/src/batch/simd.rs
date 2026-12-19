@@ -1,6 +1,6 @@
 use super::Four;
 use crate::qmath::SAT30_MAX;
-use crate::ternary::{TernaryMatrix, requant};
+use crate::ternary::TernaryMatrix;
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
@@ -9,31 +9,32 @@ mod x86 {
 
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn matvec(m: &TernaryMatrix, u: &[Four<i16>], y: &mut [Four<i16>]) {
-        let mut paired = [[0i16; 8]; 64];
-        let inputs = &mut paired[..u.len() / 2];
-        // SAFETY: SSM widths are multiples of two and at most 128.
-        unsafe {
-            for (pair, dest) in u.as_chunks::<2>().0.iter().zip(inputs.iter_mut()) {
-                let lo = _mm_loadl_epi64(pair[0].as_ptr().cast());
-                let hi = _mm_loadl_epi64(pair[1].as_ptr().cast());
-                let v = _mm_unpacklo_epi16(lo, hi);
-                _mm_storeu_si128(dest.as_mut_ptr().cast(), v);
+        let mut inputs = [[0i16; 128]; 4];
+        for (i, v) in u.iter().enumerate() {
+            for lane in 0..4 {
+                inputs[lane][i] = v[lane];
             }
-            for (row, out) in m.weights().chunks_exact(u.len()).zip(y) {
-                let mut a = _mm256_setzero_si256();
-                for (j, weights) in row.as_chunks::<4>().0.iter().enumerate() {
-                    let lo = i32::from(weights[0]) & 0xffff | (i32::from(weights[1]) << 16);
-                    let hi = i32::from(weights[2]) & 0xffff | (i32::from(weights[3]) << 16);
-                    let w = _mm256_setr_epi32(lo, lo, lo, lo, hi, hi, hi, hi);
-                    let v = _mm256_loadu_si256(inputs.as_ptr().add(j * 2).cast());
-                    a = _mm256_add_epi32(a, _mm256_madd_epi16(v, w));
+        }
+        // SAFETY: SSM widths are multiples of 16 and at most 128. Each
+        // row is read in 16-element blocks that are reused by all streams.
+        unsafe {
+            for (row, out) in m.wide_weights().chunks_exact(u.len()).zip(y) {
+                let mut acc = [_mm256_setzero_si256(); 4];
+                for (i, weights) in row.as_chunks::<16>().0.iter().enumerate() {
+                    let w = _mm256_loadu_si256(weights.as_ptr().cast());
+                    for lane in 0..4 {
+                        let v = _mm256_loadu_si256(inputs[lane].as_ptr().add(i * 16).cast());
+                        acc[lane] = _mm256_add_epi32(acc[lane], _mm256_madd_epi16(v, w));
+                    }
                 }
-                let mut acc = [0i32; 4];
-                _mm_storeu_si128(
-                    acc.as_mut_ptr().cast(),
-                    _mm_add_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256::<1>(a)),
+                let ab = _mm256_hadd_epi32(acc[0], acc[1]);
+                let cd = _mm256_hadd_epi32(acc[2], acc[3]);
+                let sums = _mm256_hadd_epi32(ab, cd);
+                let sums = _mm_add_epi32(
+                    _mm256_castsi256_si128(sums),
+                    _mm256_extracti128_si256::<1>(sums),
                 );
-                *out = acc.map(|v| requant(v, m.m(), m.s()));
+                crate::kernels::requant4(sums, out, m.m(), m.s());
             }
         }
     }
@@ -46,6 +47,10 @@ mod x86 {
         a: Four<i32>,
         dx: Four<i32>,
     ) -> Four<i64> {
+        if dx.iter().all(|&x| x.unsigned_abs() <= 32768) {
+            // SAFETY: the i32 update fits for bounded dx; each pair has 8 lanes.
+            return unsafe { recurrent32(s, b, c, a, dx) };
+        }
         let mut out = [0; 4];
         // SAFETY: each SIMD load/store fits in the four-element array.
         unsafe {
@@ -75,11 +80,68 @@ mod x86 {
         }
         out
     }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn recurrent32(
+        s: &mut [Four<i32>],
+        b: &[Four<i16>; 16],
+        c: &[Four<i16>; 16],
+        a: Four<i32>,
+        dx: Four<i32>,
+    ) -> Four<i64> {
+        // For active lanes, a <= 32767, so the rounded decay has absolute
+        // value below 2^30, and |dx * b| <= 2^30. Inactive lanes have dx=0.
+        unsafe {
+            let a = _mm256_broadcastsi128_si256(_mm_loadu_si128(a.as_ptr().cast()));
+            let dx = _mm256_broadcastsi128_si256(_mm_loadu_si128(dx.as_ptr().cast()));
+            let mask = _mm256_set1_epi32(32767);
+            let bias = _mm256_set1_epi32(16384);
+            let max = _mm256_set1_epi32(SAT30_MAX);
+            let min = _mm256_set1_epi32(-SAT30_MAX);
+            let mut even = _mm256_setzero_si256();
+            let mut odd = even;
+            for ((s, b), c) in s
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(b.as_chunks::<2>().0)
+                .zip(c.as_chunks::<2>().0)
+            {
+                let old = _mm256_loadu_si256(s.as_ptr().cast());
+                let b = _mm256_cvtepi16_epi32(_mm_loadu_si128(b.as_ptr().cast()));
+                let c = _mm256_cvtepi16_epi32(_mm_loadu_si128(c.as_ptr().cast()));
+                let hi = _mm256_mullo_epi32(_mm256_srai_epi32::<15>(old), a);
+                let lo = _mm256_mullo_epi32(_mm256_and_si256(old, mask), a);
+                let decay =
+                    _mm256_add_epi32(hi, _mm256_srai_epi32::<15>(_mm256_add_epi32(lo, bias)));
+                let next = _mm256_add_epi32(decay, _mm256_mullo_epi32(dx, b));
+                let next = _mm256_max_epi32(min, _mm256_min_epi32(max, next));
+                _mm256_storeu_si256(s.as_mut_ptr().cast(), next);
+                even = _mm256_add_epi64(even, _mm256_mul_epi32(next, c));
+                odd = _mm256_add_epi64(
+                    odd,
+                    _mm256_mul_epi32(_mm256_srli_epi64::<32>(next), _mm256_srli_epi64::<32>(c)),
+                );
+            }
+            let combine =
+                |v| _mm_add_epi64(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+            let even = combine(even);
+            let odd = combine(odd);
+            let mut out = [0; 4];
+            _mm_storeu_si128(out.as_mut_ptr().cast(), _mm_unpacklo_epi64(even, odd));
+            _mm_storeu_si128(
+                out.as_mut_ptr().add(2).cast(),
+                _mm_unpackhi_epi64(even, odd),
+            );
+            out
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
 mod arm {
     use super::*;
+    use crate::ternary::requant;
     use std::arch::aarch64::*;
 
     #[target_feature(enable = "neon")]

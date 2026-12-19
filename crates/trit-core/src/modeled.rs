@@ -63,8 +63,13 @@ impl<P: BytePredictor> Pipeline<P> {
     pub(crate) fn encode(&mut self, raw: &[u8], probabilities: &mut Vec<u16>) -> Vec<u8> {
         self.reset();
         probabilities.clear();
-        probabilities.reserve(raw.len() * 8);
-        for (byte_index, &byte) in raw.iter().enumerate() {
+        self.finish_encode(raw, probabilities)
+    }
+
+    fn finish_encode(&mut self, raw: &[u8], probabilities: &mut Vec<u16>) -> Vec<u8> {
+        let start = probabilities.len() / 8;
+        probabilities.reserve((raw.len() - start) * 8);
+        for (byte_index, &byte) in raw.iter().enumerate().skip(start) {
             for bits_seen in 0..8 {
                 let ctx = BitCtx {
                     byte_index,
@@ -286,11 +291,17 @@ impl BatchPipeline {
         self.streams.iter_mut().for_each(FastPipeline::reset);
     }
 
-    pub(crate) fn encode(&mut self, raw: &[u8]) -> Vec<u8> {
+    pub(crate) fn encode(
+        &mut self,
+        raw: &[u8],
+        baseline_probabilities: &mut Vec<u16>,
+    ) -> (Vec<u8>, Vec<u8>) {
         self.reset();
         let mut tail = raw;
         let inputs: [_; 4] =
             std::array::from_fn(|i| tail.split_off(..stream_len(raw.len(), i)).unwrap());
+        baseline_probabilities.clear();
+        baseline_probabilities.reserve(raw.len() * 8);
         for (input, probs) in inputs.iter().zip(&mut self.probabilities) {
             probs.clear();
             probs.reserve(input.len() * 8);
@@ -301,8 +312,11 @@ impl BatchPipeline {
             inputs.map(<[u8]>::len),
             |i, byte_index, stream, neural| {
                 let byte = inputs[i][byte_index];
-                code_byte(stream, byte_index, neural, |bits_seen, p1| {
+                code_byte(stream, byte_index, neural, |bits_seen, p1, base| {
                     self.probabilities[i].push(p1);
+                    if i == 0 {
+                        baseline_probabilities.push(base);
+                    }
                     Ok::<_, std::convert::Infallible>(byte & (0x80 >> bits_seen) != 0)
                 })
             },
@@ -317,7 +331,10 @@ impl BatchPipeline {
         for lane in encoded {
             payload.extend(lane);
         }
-        payload
+        let baseline = self.streams[0]
+            .baseline
+            .finish_encode(raw, baseline_probabilities);
+        (baseline, payload)
     }
 
     pub(crate) fn decode(&mut self, payload: &[u8], mut raw: &mut [u8]) -> io::Result<()> {
@@ -343,7 +360,7 @@ impl BatchPipeline {
             &mut self.streams,
             std::array::from_fn(|i| outputs[i].len()),
             |i, byte_index, stream, neural| {
-                let byte = code_byte(stream, byte_index, neural, |_, p1| {
+                let byte = code_byte(stream, byte_index, neural, |_, p1, _| {
                     decoders[i].decode_bit(p1).map_err(error)
                 })?;
                 outputs[i][byte_index] = byte;
@@ -368,11 +385,16 @@ fn batch_bytes<E>(
     mut code: impl FnMut(usize, usize, &mut FastPipeline<CachedDistribution>, bool) -> Result<u8, E>,
 ) -> Result<(), E> {
     let mut indices = [0; 4];
-    loop {
+    while indices != lengths {
         let mut update = [None; 4];
-        // Advance each independent coder up to its next neural byte.
-        for (lane, stream) in streams.iter_mut().enumerate() {
-            while indices[lane] < lengths[lane] {
+        let mut ready = std::array::from_fn::<_, 4, _>(|lane| indices[lane] == lengths[lane]);
+        // Match-only bytes do not advance the SSM clock. Each live lane
+        // contributes at most one neural byte to the next model step.
+        while !ready.iter().all(|&done| done) {
+            for (lane, stream) in streams.iter_mut().enumerate() {
+                if ready[lane] {
+                    continue;
+                }
                 let byte_index = indices[lane];
                 indices[lane] += 1;
                 let neural = stream.start_byte();
@@ -380,26 +402,22 @@ fn batch_bytes<E>(
                     stream.neural.predictor_mut().0 = model.distributions()[lane];
                 }
                 let byte = code(lane, byte_index, stream, neural)?;
-                if neural {
-                    if indices[lane] < lengths[lane] {
-                        update[lane] = Some(byte);
-                    }
-                    break;
+                ready[lane] = neural || indices[lane] == lengths[lane];
+                if neural && indices[lane] < lengths[lane] {
+                    update[lane] = Some(byte);
                 }
             }
         }
-        if indices == lengths {
-            return Ok(());
-        }
         model.update(update);
     }
+    Ok(())
 }
 
 fn code_byte<E>(
     stream: &mut FastPipeline<CachedDistribution>,
     byte_index: usize,
     neural: bool,
-    mut code: impl FnMut(u8, u16) -> Result<bool, E>,
+    mut code: impl FnMut(u8, u16, u16) -> Result<bool, E>,
 ) -> Result<u8, E> {
     let mut prefix = 0;
     for bits_seen in 0..8 {
@@ -408,7 +426,7 @@ fn code_byte<E>(
             bits_seen,
             prefix,
         };
-        let bit = stream.step(&ctx, neural, |p1, _| code(bits_seen, p1))?;
+        let bit = stream.step(&ctx, neural, |p1, base| code(bits_seen, p1, base))?;
         prefix = (prefix << 1) | u8::from(bit);
     }
     Ok(prefix)
@@ -474,5 +492,23 @@ mod tests {
         let mut decoded = vec![0; raw.len()];
         fast.decode(&encoded, &mut decoded).unwrap();
         assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn batched_encode_reuses_the_first_stream_without_changing_the_baseline() {
+        let weights = SsmWeights::parse(super::super::FAST_WEIGHTS).unwrap();
+        let mut batch = BatchPipeline::new(&weights);
+        let mut baseline = Pipeline::new(Order1::new());
+        let mut p = Vec::new();
+        let raw = b"abcde\x00abcde\x80z and then abcde\x00abcde\x80z".repeat(3);
+        for len in [raw.len(), 0, 3, raw.len() - 1] {
+            let input = &raw[..len];
+            let expected = baseline.encode(input, &mut p);
+            let (base, encoded) = batch.encode(input, &mut p);
+            assert_eq!(base, expected);
+            let mut decoded = vec![0; len];
+            batch.decode(&encoded, &mut decoded).unwrap();
+            assert_eq!(decoded, input);
+        }
     }
 }
