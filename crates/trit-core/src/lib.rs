@@ -446,9 +446,10 @@ fn decompress_inner(
                     .ssm(matching_weights.unwrap())
                     .decode(&job.payload, &mut job.chunk),
                 FAST_LZ_RANS => fast::decode(&job.payload, &mut job.chunk),
-                FAST_SSM_MODELED => lane
-                    .fast_ssm(matching_weights.unwrap())
-                    .decode(&job.payload, &mut job.chunk),
+                FAST_SSM_MODELED => {
+                    let (baseline, fast_ssm) = lane.fast_ssm(matching_weights.unwrap());
+                    fast_ssm.decode(baseline, &job.payload, &mut job.chunk)
+                }
                 _ => Ok(()),
             };
         });
@@ -584,14 +585,16 @@ impl Lane {
         let mut probabilities = std::mem::take(&mut self.probabilities);
         let (baseline, ssm) = match options {
             Some((SsmMode::Fast, weights)) => {
-                let pipeline = self.fast_ssm.get_or_insert_with(|| {
-                    modeled::FastPipeline::new(TernarySsm::new(weights.clone()))
-                });
+                let mut baseline_probabilities =
+                    std::mem::take(&mut self.fast_baseline_probabilities);
+                let (baseline, pipeline) = self.fast_ssm(weights);
                 let (baseline, fast) = pipeline.encode_with_baseline(
+                    baseline,
                     raw,
                     &mut probabilities,
-                    &mut self.fast_baseline_probabilities,
+                    &mut baseline_probabilities,
                 );
+                self.fast_baseline_probabilities = baseline_probabilities;
                 (baseline, Some((FAST_SSM_MODELED, fast)))
             }
             options => {
@@ -628,9 +631,20 @@ impl Lane {
             .get_or_insert_with(|| modeled::Pipeline::new(TernarySsm::new(weights.clone())))
     }
 
-    fn fast_ssm(&mut self, weights: &SsmWeights) -> &mut modeled::FastPipeline<TernarySsm> {
-        self.fast_ssm
-            .get_or_insert_with(|| modeled::FastPipeline::new(TernarySsm::new(weights.clone())))
+    fn fast_ssm(
+        &mut self,
+        weights: &SsmWeights,
+    ) -> (
+        &mut modeled::Pipeline<Order1>,
+        &mut modeled::FastPipeline<TernarySsm>,
+    ) {
+        let baseline = self
+            .baseline
+            .get_or_insert_with(|| modeled::Pipeline::new(Order1::new()));
+        let fast = self
+            .fast_ssm
+            .get_or_insert_with(|| modeled::FastPipeline::new(TernarySsm::new(weights.clone())));
+        (baseline, fast)
     }
 }
 
