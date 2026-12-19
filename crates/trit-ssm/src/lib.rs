@@ -15,6 +15,7 @@
 )]
 
 mod adapter;
+mod batch;
 mod counter;
 pub mod fixed;
 mod kernels;
@@ -27,6 +28,7 @@ pub mod ternary;
 pub mod tssm;
 
 pub use adapter::ByteToBit;
+pub use batch::BatchedTernarySsm;
 pub use counter::Counter;
 pub use micro_ssm::TernarySsm;
 pub use mixer::{

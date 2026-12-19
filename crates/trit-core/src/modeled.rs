@@ -3,9 +3,12 @@ use std::io;
 use trit_lz::{HashMatchModel, MatchModel};
 use trit_rans::{BitDecoder, BitEncoder, RansDecoder, RansEncoder};
 use trit_ssm::{
-    BitCtx, BitModel, BytePredictor, ByteToBit, Counter, DEFAULT_LEARNING_RATE, MIXER_CONTEXTS,
-    Mixer, Order0, Order1, Order2, fixed::PROB_ONE, mixer_context,
+    BASELINE_MODEL_ID, BatchedTernarySsm, BitCtx, BitModel, BytePredictor, ByteToBit, Counter,
+    DEFAULT_LEARNING_RATE, Dist256, MIXER_CONTEXTS, Mixer, ModelId, Order0, Order1, Order2,
+    fixed::PROB_ONE, mixer_context,
 };
+
+use super::SsmWeights;
 
 pub(crate) struct Pipeline<P> {
     order0: Order0,
@@ -176,7 +179,8 @@ impl<P: BytePredictor> FastPipeline<P> {
         Ok(bit)
     }
 
-    pub(crate) fn encode_with_baseline(
+    #[cfg(test)]
+    fn encode_with_baseline(
         &mut self,
         raw: &[u8],
         probabilities: &mut Vec<u16>,
@@ -246,6 +250,168 @@ fn encode_probabilities(raw: &[u8], probabilities: &[u16]) -> Vec<u8> {
         .unwrap();
     }
     encoder.finish()
+}
+
+#[derive(Clone, Copy)]
+struct CachedDistribution(Dist256);
+
+impl BytePredictor for CachedDistribution {
+    fn reset(&mut self) {}
+    fn predict(&mut self) -> &Dist256 {
+        &self.0
+    }
+    fn update(&mut self, _: u8) {}
+    fn model_id(&self) -> ModelId {
+        BASELINE_MODEL_ID
+    }
+}
+
+pub(crate) struct BatchPipeline {
+    neural: BatchedTernarySsm,
+    streams: [FastPipeline<CachedDistribution>; 4],
+    probabilities: [Vec<u16>; 4],
+}
+
+impl BatchPipeline {
+    pub(crate) fn new(weights: &SsmWeights) -> Self {
+        Self {
+            neural: BatchedTernarySsm::new(weights.clone()),
+            streams: std::array::from_fn(|_| FastPipeline::new(CachedDistribution([256; 256]))),
+            probabilities: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.neural.reset();
+        self.streams.iter_mut().for_each(FastPipeline::reset);
+    }
+
+    pub(crate) fn encode(&mut self, raw: &[u8]) -> Vec<u8> {
+        self.reset();
+        let mut tail = raw;
+        let inputs: [_; 4] =
+            std::array::from_fn(|i| tail.split_off(..stream_len(raw.len(), i)).unwrap());
+        for (input, probs) in inputs.iter().zip(&mut self.probabilities) {
+            probs.clear();
+            probs.reserve(input.len() * 8);
+        }
+        batch_bytes(
+            &mut self.neural,
+            &mut self.streams,
+            inputs.map(<[u8]>::len),
+            |i, byte_index, stream, neural| {
+                let byte = inputs[i][byte_index];
+                code_byte(stream, byte_index, neural, |bits_seen, p1| {
+                    self.probabilities[i].push(p1);
+                    Ok::<_, std::convert::Infallible>(byte & (0x80 >> bits_seen) != 0)
+                })
+            },
+        )
+        .unwrap();
+        let encoded: [_; 4] =
+            std::array::from_fn(|i| encode_probabilities(inputs[i], &self.probabilities[i]));
+        let mut payload = Vec::with_capacity(12 + encoded.iter().map(Vec::len).sum::<usize>());
+        for lane in &encoded[..3] {
+            payload.extend_from_slice(&(lane.len() as u32).to_be_bytes());
+        }
+        for lane in encoded {
+            payload.extend(lane);
+        }
+        payload
+    }
+
+    pub(crate) fn decode(&mut self, payload: &[u8], mut raw: &mut [u8]) -> io::Result<()> {
+        let bad_frame = || super::invalid("invalid batched SSM stream lengths");
+        let error = |_| super::invalid("invalid batched SSM rANS payload");
+        let (lengths, mut tail) = payload.split_at_checked(12).ok_or_else(bad_frame)?;
+        let mut decoders = Vec::with_capacity(4);
+        let mut outputs = Vec::with_capacity(4);
+        let raw_len = raw.len();
+        for i in 0..4 {
+            let len = if i < 3 {
+                u32::from_be_bytes(lengths[i * 4..i * 4 + 4].try_into().unwrap()) as usize
+            } else {
+                tail.len()
+            };
+            let lane = tail.split_off(..len).ok_or_else(bad_frame)?;
+            decoders.push(RansDecoder::new(lane).map_err(error)?);
+            outputs.push(raw.split_off_mut(..stream_len(raw_len, i)).unwrap());
+        }
+        self.reset();
+        batch_bytes(
+            &mut self.neural,
+            &mut self.streams,
+            std::array::from_fn(|i| outputs[i].len()),
+            |i, byte_index, stream, neural| {
+                let byte = code_byte(stream, byte_index, neural, |_, p1| {
+                    decoders[i].decode_bit(p1).map_err(error)
+                })?;
+                outputs[i][byte_index] = byte;
+                Ok::<_, io::Error>(byte)
+            },
+        )?;
+        for decoder in decoders {
+            decoder.finish().map_err(error)?;
+        }
+        Ok(())
+    }
+}
+
+fn stream_len(raw_len: usize, lane: usize) -> usize {
+    raw_len / 4 + usize::from(lane < raw_len % 4)
+}
+
+fn batch_bytes<E>(
+    model: &mut BatchedTernarySsm,
+    streams: &mut [FastPipeline<CachedDistribution>; 4],
+    lengths: [usize; 4],
+    mut code: impl FnMut(usize, usize, &mut FastPipeline<CachedDistribution>, bool) -> Result<u8, E>,
+) -> Result<(), E> {
+    let mut indices = [0; 4];
+    loop {
+        let mut update = [None; 4];
+        // Advance each independent coder up to its next neural byte.
+        for (lane, stream) in streams.iter_mut().enumerate() {
+            while indices[lane] < lengths[lane] {
+                let byte_index = indices[lane];
+                indices[lane] += 1;
+                let neural = stream.start_byte();
+                if neural {
+                    stream.neural.predictor_mut().0 = model.distributions()[lane];
+                }
+                let byte = code(lane, byte_index, stream, neural)?;
+                if neural {
+                    if indices[lane] < lengths[lane] {
+                        update[lane] = Some(byte);
+                    }
+                    break;
+                }
+            }
+        }
+        if indices == lengths {
+            return Ok(());
+        }
+        model.update(update);
+    }
+}
+
+fn code_byte<E>(
+    stream: &mut FastPipeline<CachedDistribution>,
+    byte_index: usize,
+    neural: bool,
+    mut code: impl FnMut(u8, u16) -> Result<bool, E>,
+) -> Result<u8, E> {
+    let mut prefix = 0;
+    for bits_seen in 0..8 {
+        let ctx = BitCtx {
+            byte_index,
+            bits_seen,
+            prefix,
+        };
+        let bit = stream.step(&ctx, neural, |p1, _| code(bits_seen, p1))?;
+        prefix = (prefix << 1) | u8::from(bit);
+    }
+    Ok(prefix)
 }
 
 #[cfg(test)]
