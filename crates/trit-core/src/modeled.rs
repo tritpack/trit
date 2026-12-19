@@ -417,11 +417,11 @@ struct BatchStream {
 }
 
 fn batch_baseline(order2: Order2) -> Pipeline<Order1> {
-    Pipeline::with_models(
-        Order1::new_sparse(),
-        order2,
-        HashMatchModel::with_config(DEFAULT_MIN_LEN, DEFAULT_TABLE_LOG2 - 2),
-    )
+    Pipeline::with_models(Order1::new_sparse(), order2, batch_match_model())
+}
+
+fn batch_match_model() -> HashMatchModel {
+    HashMatchModel::with_config(DEFAULT_MIN_LEN, DEFAULT_TABLE_LOG2 - 2)
 }
 
 pub(crate) fn encode_batch_independently(
@@ -489,7 +489,7 @@ fn encode_batch_sharing_prefix(
 ) -> (Option<Vec<u8>>, Vec<u8>) {
     let prefix_len = stream_len(raw.len(), 0);
     let (prefix, mut tail) = raw.split_at(prefix_len);
-    let mut shared = batch_baseline(best_order2(raw.len()));
+    let mut shared = batch_baseline(Order2::new_lazy());
     let mut fast = FastPipeline::new(trit_ssm::TernarySsm::new(weights.clone()));
     let mut fallback = Blend::new(HashMatchModel::new());
     let mut fallback_probs = Vec::with_capacity(raw.len());
@@ -523,11 +523,11 @@ fn encode_batch_sharing_prefix(
     }
     let first = encode_packed(prefix, &probabilities, usize::MAX).unwrap();
     drop(probabilities);
-    let batch_blend = std::mem::replace(&mut shared.blend, fallback);
+    shared.blend = fallback;
     shared.append_probabilities(tail, prefix_len, &mut fallback_probs);
+    shared.blend = Blend::new(batch_match_model());
     let baseline = encode_packed(raw, &fallback_probs, raw.len().saturating_sub(1));
     drop(fallback_probs);
-    shared.blend = batch_blend;
     let mut size = 12 + first.len();
     let mut encoded = [first, Vec::new(), Vec::new(), Vec::new()];
     let mut probabilities = Vec::with_capacity(prefix_len);
