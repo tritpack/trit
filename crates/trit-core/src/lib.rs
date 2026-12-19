@@ -267,8 +267,19 @@ fn compress_inner(
         }
 
         workers.run(&mut jobs[..batch], |lane, job| {
-            (job.mode, job.encoded) = lane.encode(&job.raw, ssm, batch_weights.as_ref());
+            job.error = match lane.encode(&job.raw, ssm, batch_weights.as_ref()) {
+                Ok(encoded) => {
+                    (job.mode, job.encoded) = encoded;
+                    None
+                }
+                Err(error) => Some(error),
+            };
         });
+        for job in &mut jobs[..batch] {
+            if let Some(error) = job.error.take() {
+                return Err(error);
+            }
+        }
 
         if !header_written
             && ssm.is_some_and(|(mode, _)| jobs[..batch].iter().any(|job| job.mode == mode.frame()))
@@ -486,6 +497,7 @@ struct EncodeJob {
     mode: u8,
     encoded: Vec<u8>,
     raw_crc: u32,
+    error: Option<io::Error>,
 }
 
 struct DecodeJob {
@@ -598,12 +610,12 @@ impl Lane {
         raw: &[u8],
         options: Option<(SsmMode, &SsmWeights)>,
         batch_weights: Option<&BatchedSsmWeights>,
-    ) -> (u8, Vec<u8>) {
+    ) -> io::Result<(u8, Vec<u8>)> {
         let mut probabilities = std::mem::take(&mut self.probabilities);
         let (baseline, ssm) = match options {
             Some((SsmMode::Batch, _)) => {
                 let (baseline, batched) =
-                    modeled::BatchPipeline::new(batch_weights.unwrap()).encode(raw);
+                    modeled::BatchPipeline::new(batch_weights.unwrap()).encode(raw)?;
                 (baseline, Some((BATCH_SSM_MODELED, batched)))
             }
             options => {
@@ -629,7 +641,7 @@ impl Lane {
         if let Some((mode, ssm)) = ssm.filter(|(_, ssm)| ssm.len() < best_len) {
             best = (mode, ssm);
         }
-        best
+        Ok(best)
     }
 
     fn baseline(&mut self) -> &mut modeled::Pipeline<Order1> {

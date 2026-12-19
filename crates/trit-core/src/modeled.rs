@@ -1,4 +1,7 @@
-use std::io;
+use std::{
+    fs::File,
+    io::{self, Read, Seek, SeekFrom, Write},
+};
 
 use trit_lz::{HashMatchModel, MatchModel};
 use trit_rans::{BitDecoder, BitEncoder, RansDecoder, RansEncoder};
@@ -65,12 +68,21 @@ impl<P: BytePredictor> Pipeline<P> {
     pub(crate) fn encode(&mut self, raw: &[u8], probabilities: &mut Vec<u16>) -> Vec<u8> {
         self.reset();
         probabilities.clear();
-        self.finish_encode(raw, probabilities)
+        probabilities.reserve(raw.len() * 8);
+        self.encode_forward(raw, 0, |p1| {
+            probabilities.push(p1);
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+        encode_probabilities(raw, probabilities)
     }
 
-    fn finish_encode(&mut self, raw: &[u8], probabilities: &mut Vec<u16>) -> Vec<u8> {
-        let start = probabilities.len() / 8;
-        probabilities.reserve((raw.len() - start) * 8);
+    fn encode_forward<E>(
+        &mut self,
+        raw: &[u8],
+        start: usize,
+        mut record: impl FnMut(u16) -> Result<(), E>,
+    ) -> Result<(), E> {
         for (byte_index, &byte) in raw.iter().enumerate().skip(start) {
             for bits_seen in 0..8 {
                 let ctx = BitCtx {
@@ -83,13 +95,12 @@ impl<P: BytePredictor> Pipeline<P> {
                     },
                 };
                 self.step(&ctx, |p1, _, _| {
-                    probabilities.push(p1);
-                    Ok::<_, std::convert::Infallible>(byte & (0x80 >> bits_seen) != 0)
-                })
-                .unwrap();
+                    record(p1)?;
+                    Ok(byte & (0x80 >> bits_seen) != 0)
+                })?;
             }
         }
-        encode_probabilities(raw, probabilities)
+        Ok(())
     }
 
     pub(crate) fn decode(&mut self, payload: &[u8], raw: &mut [u8]) -> io::Result<()> {
@@ -263,6 +274,87 @@ fn encode_probabilities(raw: &[u8], probabilities: &[u16]) -> Vec<u8> {
     encoder.finish()
 }
 
+const PROBABILITY_BLOCK: usize = 64 * 1024;
+
+// Models predict forward, but a single rANS state consumes probabilities
+// backward. Each stream has its own region and one block of resident scratch.
+struct ProbabilitySpool {
+    file: File,
+    streams: [ProbabilityStream; 5],
+}
+
+struct ProbabilityStream {
+    offset: u64,
+    written: usize,
+    pending: Vec<u8>,
+}
+
+impl ProbabilityStream {
+    fn flush(&mut self, file: &mut File) -> io::Result<()> {
+        if !self.pending.is_empty() {
+            file.seek(SeekFrom::Start(self.offset + self.written as u64))?;
+            file.write_all(&self.pending)?;
+            self.written += self.pending.len();
+            self.pending.clear();
+        }
+        Ok(())
+    }
+}
+
+impl ProbabilitySpool {
+    fn new(lengths: [usize; 5]) -> io::Result<Self> {
+        let mut offset = 0;
+        Ok(Self {
+            file: tempfile::tempfile()?,
+            streams: lengths.map(|len| {
+                let start = offset;
+                offset += (len * 16) as u64;
+                ProbabilityStream {
+                    offset: start,
+                    written: 0,
+                    pending: Vec::with_capacity(PROBABILITY_BLOCK.min(len * 16)),
+                }
+            }),
+        })
+    }
+
+    fn push(&mut self, i: usize, p1: u16) -> io::Result<()> {
+        let stream = &mut self.streams[i];
+        stream.pending.extend_from_slice(&p1.to_le_bytes());
+        if stream.pending.len() == PROBABILITY_BLOCK {
+            stream.flush(&mut self.file)?;
+        }
+        Ok(())
+    }
+
+    fn encode(&mut self, i: usize, raw: &[u8]) -> io::Result<Vec<u8>> {
+        let stream = &mut self.streams[i];
+        let mut encoder = RansEncoder::with_capacity(raw.len());
+        let mut bit = raw.len() * 8;
+        let mut encode_block = |bytes: &[u8]| {
+            for p in bytes.as_chunks::<2>().0.iter().rev() {
+                bit -= 1;
+                encoder.encode_bit(
+                    u16::from_le_bytes(*p),
+                    raw[bit / 8] & (0x80 >> (bit % 8)) != 0,
+                );
+            }
+        };
+        encode_block(&stream.pending);
+        if stream.written != 0 {
+            stream.pending.resize(PROBABILITY_BLOCK, 0);
+            for offset in (0..stream.written).step_by(PROBABILITY_BLOCK).rev() {
+                self.file
+                    .seek(SeekFrom::Start(stream.offset + offset as u64))?;
+                self.file.read_exact(&mut stream.pending)?;
+                encode_block(&stream.pending);
+            }
+        }
+        debug_assert_eq!(bit, 0);
+        Ok(encoder.finish())
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CachedDistribution(Dist256);
 
@@ -295,12 +387,13 @@ impl<'a> BatchPipeline<'a> {
         }
     }
 
-    pub(crate) fn encode(mut self, raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    pub(crate) fn encode(mut self, raw: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
         let mut tail = raw;
         let inputs: [_; 4] =
             std::array::from_fn(|i| tail.split_off(..stream_len(raw.len(), i)).unwrap());
-        let mut baseline_probabilities = Vec::with_capacity(inputs[0].len() * 8);
-        let mut probabilities = inputs.map(|input| Vec::with_capacity(input.len() * 8));
+        let mut probabilities = ProbabilitySpool::new(std::array::from_fn(|i| {
+            inputs.get(i).map_or(raw.len(), |input| input.len())
+        }))?;
         batch_bytes(
             &mut self.neural,
             &mut self.streams,
@@ -308,21 +401,21 @@ impl<'a> BatchPipeline<'a> {
             |i, byte_index, stream, neural| {
                 let byte = inputs[i][byte_index];
                 code_byte(stream, byte_index, neural, |bits_seen, p1, base| {
-                    probabilities[i].push(p1);
+                    probabilities.push(i, p1)?;
                     if i == 0 {
-                        baseline_probabilities.push(base);
+                        probabilities.push(4, base)?;
                     }
-                    Ok::<_, std::convert::Infallible>(byte & (0x80 >> bits_seen) != 0)
+                    Ok::<_, io::Error>(byte & (0x80 >> bits_seen) != 0)
                 })
             },
-        )
-        .unwrap();
+        )?;
         let mut streams = self.streams.into_iter();
         let mut baseline = streams.next().unwrap().baseline;
         drop(streams);
-        let mut inputs = inputs.into_iter();
-        let encoded =
-            probabilities.map(|probs| encode_probabilities(inputs.next().unwrap(), &probs));
+        let mut encoded = Vec::with_capacity(4);
+        for (i, input) in inputs.into_iter().enumerate() {
+            encoded.push(probabilities.encode(i, input)?);
+        }
         let mut payload = Vec::with_capacity(12 + encoded.iter().map(Vec::len).sum::<usize>());
         for lane in &encoded[..3] {
             payload.extend_from_slice(&(lane.len() as u32).to_be_bytes());
@@ -330,8 +423,9 @@ impl<'a> BatchPipeline<'a> {
         for lane in encoded {
             payload.extend(lane);
         }
-        let baseline = baseline.finish_encode(raw, &mut baseline_probabilities);
-        (baseline, payload)
+        baseline.encode_forward(raw, inputs[0].len(), |p1| probabilities.push(4, p1))?;
+        let baseline = probabilities.encode(4, raw)?;
+        Ok((baseline, payload))
     }
 
     pub(crate) fn decode(mut self, payload: &[u8], mut raw: &mut [u8]) -> io::Result<()> {
@@ -500,13 +594,35 @@ mod tests {
         for len in [raw.len(), 0, 3, raw.len() - 1] {
             let input = &raw[..len];
             let expected = baseline.encode(input, &mut p);
-            let (base, encoded) = BatchPipeline::new(&weights).encode(input);
+            let (base, encoded) = BatchPipeline::new(&weights).encode(input).unwrap();
             assert_eq!(base, expected);
             let mut decoded = vec![0; len];
             BatchPipeline::new(&weights)
                 .decode(&encoded, &mut decoded)
                 .unwrap();
             assert_eq!(decoded, input);
+        }
+    }
+
+    #[test]
+    fn probability_spool_preserves_reverse_order_across_interleaved_blocks() {
+        let lengths = [0, 1, 4096, 4097, 8193];
+        let inputs = lengths.map(|len| vec![0b0110_1001; len]);
+        let mut spool = ProbabilitySpool::new(lengths).unwrap();
+        let p1 = |stream, bit| (1 + (stream * 23 + bit * 19) % 4095) as u16;
+        for bit in 0..lengths[4] * 8 {
+            for (stream, len) in lengths.into_iter().enumerate() {
+                if bit < len * 8 {
+                    spool.push(stream, p1(stream, bit)).unwrap();
+                }
+            }
+        }
+        for (stream, raw) in inputs.iter().enumerate() {
+            let probs: Vec<_> = (0..raw.len() * 8).map(|bit| p1(stream, bit)).collect();
+            assert_eq!(
+                spool.encode(stream, raw).unwrap(),
+                encode_probabilities(raw, &probs)
+            );
         }
     }
 }
