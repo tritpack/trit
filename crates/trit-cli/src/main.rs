@@ -31,8 +31,8 @@ struct Args {
     #[arg(short = 'd', action = clap::ArgAction::Set, num_args = 2, value_names = ["IN.TRIT", "OUT"])]
     decompress: Option<Vec<PathBuf>>,
 
-    /// chunks to process in parallel; 0 uses every core. defaults to 0
-    /// unless --best, --weights, or --baseline is set (default 1).
+    /// chunks to process in parallel; 0 uses every core (default 0, or 1 with
+    /// --best, --weights, or --baseline).
     /// output is identical for every value.
     #[arg(long, value_name = "N")]
     threads: Option<usize>,

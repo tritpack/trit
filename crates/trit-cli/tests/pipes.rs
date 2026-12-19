@@ -207,6 +207,7 @@ fn help_describes_pipes_and_compression_modes() {
         "stdin or stdout",
         "show help",
         "show version",
+        "default 0, or 1 with --best, --weights, or --baseline",
     ] {
         assert!(help.contains(text), "{help}");
     }
