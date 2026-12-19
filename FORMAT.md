@@ -146,6 +146,8 @@ Divide the raw chunk into four contiguous streams. Stream `i` (0–3) has
 zero with independent model, APM, match, and rANS state, using the mode-4
 prediction and update rules and the same bundled checkpoint. Implementations
 can schedule the streams together for SIMD without changing their predictions.
+Each stream uses a match table of 2^20 end offsets: rotate the suffix hash
+left by 20 and mask the low 20 bits. All other match rules are unchanged.
 
 The payload starts with three big-endian u32 lengths (streams 0–2); the
 remaining payload after those three streams belongs to stream 3. The four

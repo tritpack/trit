@@ -168,7 +168,7 @@ fn batched_mode_round_trips_and_enforces_framing() {
     assert_eq!(archive[50], 5);
     assert_eq!(
         format!("{:x}", Sha256::digest(&archive)),
-        "f4e8ec8b03c5328aa5b6b0384b4bd4fc15a6f32ae4bb638fa3f6b9520094f085"
+        "3b0f647fd8b077d2ff6f3bda000565cfe50108f78d30a98dcf48371847b2a7f4"
     );
     for threads in [1, 4] {
         let mut restored = Vec::new();
