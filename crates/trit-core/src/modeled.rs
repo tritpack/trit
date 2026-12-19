@@ -18,9 +18,13 @@ pub(crate) struct Pipeline<P> {
 
 impl<P: BytePredictor> Pipeline<P> {
     pub(crate) fn new(predictor: P) -> Self {
+        Self::with_order2(predictor, Order2::default())
+    }
+
+    fn with_order2(predictor: P, order2: Order2) -> Self {
         Self {
             order0: Order0::new(),
-            order2: Order2::new(Order2::DEFAULT_TABLE_BITS),
+            order2,
             byte: ByteToBit::new(predictor),
             matches: HashMatchModel::new(),
             mixer: Mixer::new(MIXER_CONTEXTS, DEFAULT_LEARNING_RATE),
@@ -125,8 +129,12 @@ pub(crate) struct FastPipeline<P> {
 
 impl<P: BytePredictor> FastPipeline<P> {
     pub(crate) fn new(predictor: P) -> Self {
+        Self::with_baseline(predictor, Pipeline::new(Order1::new()))
+    }
+
+    fn with_baseline(predictor: P, baseline: Pipeline<Order1>) -> Self {
         Self {
-            baseline: Pipeline::new(Order1::new()),
+            baseline,
             neural: ByteToBit::new(predictor),
             apm: vec![Counter::new(); APM_SIZE],
             phase: 0,
@@ -278,7 +286,12 @@ impl<'a> BatchPipeline<'a> {
     pub(crate) fn new(weights: &'a BatchedSsmWeights) -> Self {
         Self {
             neural: BatchedTernarySsm::new(weights),
-            streams: std::array::from_fn(|_| FastPipeline::new(CachedDistribution([256; 256]))),
+            streams: std::array::from_fn(|_| {
+                FastPipeline::with_baseline(
+                    CachedDistribution([256; 256]),
+                    Pipeline::with_order2(Order1::new(), Order2::new_lazy()),
+                )
+            }),
         }
     }
 

@@ -28,8 +28,6 @@ const VERSION: [u8; 2] = [1, 1];
 const SSM_MINOR: u8 = 2;
 const FAST_SSM_MINOR: u8 = 4;
 const BATCH_SSM_MINOR: u8 = 5;
-// Each mode-5 chunk needs four independent adaptive model tables.
-const BATCH_SSM_MAX_IN_FLIGHT: usize = 4;
 const SSM_FLAG: u16 = 1;
 const FAST_SSM_FLAG: u16 = 4;
 const BATCH_SSM_FLAG: u16 = 8;
@@ -241,11 +239,6 @@ fn compress_inner(
     let batch_weights = ssm
         .filter(|(mode, _)| matches!(mode, SsmMode::Batch))
         .map(|(_, weights)| BatchedSsmWeights::new(weights.clone()));
-    let width = if batch_weights.is_some() {
-        workers.width().min(BATCH_SSM_MAX_IN_FLIGHT)
-    } else {
-        workers.width()
-    };
     if header_written {
         write_header(&mut output, chunk_log2, None)?;
     }
@@ -256,7 +249,7 @@ fn compress_inner(
     let mut total_len = 0;
     loop {
         let mut batch = 0;
-        while batch < width {
+        while batch < workers.width() {
             if jobs.len() == batch {
                 jobs.push(EncodeJob::default());
             }
@@ -316,7 +309,7 @@ fn compress_inner(
             writer.write_all(&frame)?;
             writer.write_all(encoded)?;
         }
-        if batch < width {
+        if batch < workers.width() {
             break;
         }
     }
@@ -431,11 +424,6 @@ fn decompress_inner(
     let batch_weights = matching_weights
         .filter(|_| matches!(header.ssm, Some((SsmMode::Batch, _))))
         .map(|weights| BatchedSsmWeights::new(weights.clone()));
-    let width = if batch_weights.is_some() {
-        workers.width().min(BATCH_SSM_MAX_IN_FLIGHT)
-    } else {
-        workers.width()
-    };
     let mut jobs: Vec<DecodeJob> = Vec::new();
     let mut sha = Sha256::new();
     let mut total_len = 0;
@@ -443,7 +431,7 @@ fn decompress_inner(
     loop {
         let mut batch = 0;
         let mut stop = Ok(false);
-        while batch < width {
+        while batch < workers.width() {
             if jobs.len() == batch {
                 jobs.push(DecodeJob::default());
             }
