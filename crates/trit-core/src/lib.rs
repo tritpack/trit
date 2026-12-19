@@ -2,6 +2,7 @@
 
 mod fast;
 mod modeled;
+mod probe;
 
 use std::{
     fs::File,
@@ -91,9 +92,10 @@ pub fn compress_with_threads(
     compress_inner(input, output, chunk_log2, threads, None)
 }
 
-/// Tries both baseline and SSM modeling for every chunk. The smallest payload
-/// wins, preferring stored, then baseline, then SSM on ties. The archive
-/// references the external weights only if an SSM chunk is emitted.
+/// Tries baseline modeling for every chunk and SSM modeling unless a prefix
+/// probe suggests the chunk is incompressible. The smallest payload wins,
+/// preferring stored, then baseline, then SSM on ties. The archive references
+/// the external weights only if an SSM chunk is emitted.
 pub fn compress_with_weights(
     input: impl Read,
     output: impl Write,
@@ -110,7 +112,7 @@ pub fn compress_with_weights(
     )
 }
 
-/// Tries the embedded fast SSM model alongside the stored and baseline modes.
+/// Like [compress_with_weights], but with the embedded fast SSM model.
 pub fn compress_best(
     input: impl Read,
     output: impl Write,
@@ -444,9 +446,10 @@ fn decompress_inner(
                     .ssm(matching_weights.unwrap())
                     .decode(&job.payload, &mut job.chunk),
                 FAST_LZ_RANS => fast::decode(&job.payload, &mut job.chunk),
-                FAST_SSM_MODELED => lane
-                    .fast_ssm(matching_weights.unwrap())
-                    .decode(&job.payload, &mut job.chunk),
+                FAST_SSM_MODELED => {
+                    let (baseline, fast_ssm) = lane.fast_ssm(matching_weights.unwrap());
+                    fast_ssm.decode(baseline, &job.payload, &mut job.chunk)
+                }
                 _ => Ok(()),
             };
         });
@@ -578,17 +581,20 @@ impl Lane {
     }
 
     fn encode(&mut self, raw: &[u8], options: Option<(SsmMode, &SsmWeights)>) -> (u8, Vec<u8>) {
+        let options = options.filter(|_| !probe::likely_incompressible(raw));
         let mut probabilities = std::mem::take(&mut self.probabilities);
         let (baseline, ssm) = match options {
             Some((SsmMode::Fast, weights)) => {
-                let pipeline = self.fast_ssm.get_or_insert_with(|| {
-                    modeled::FastPipeline::new(TernarySsm::new(weights.clone()))
-                });
+                let mut baseline_probabilities =
+                    std::mem::take(&mut self.fast_baseline_probabilities);
+                let (baseline, pipeline) = self.fast_ssm(weights);
                 let (baseline, fast) = pipeline.encode_with_baseline(
+                    baseline,
                     raw,
                     &mut probabilities,
-                    &mut self.fast_baseline_probabilities,
+                    &mut baseline_probabilities,
                 );
+                self.fast_baseline_probabilities = baseline_probabilities;
                 (baseline, Some((FAST_SSM_MODELED, fast)))
             }
             options => {
@@ -625,9 +631,20 @@ impl Lane {
             .get_or_insert_with(|| modeled::Pipeline::new(TernarySsm::new(weights.clone())))
     }
 
-    fn fast_ssm(&mut self, weights: &SsmWeights) -> &mut modeled::FastPipeline<TernarySsm> {
-        self.fast_ssm
-            .get_or_insert_with(|| modeled::FastPipeline::new(TernarySsm::new(weights.clone())))
+    fn fast_ssm(
+        &mut self,
+        weights: &SsmWeights,
+    ) -> (
+        &mut modeled::Pipeline<Order1>,
+        &mut modeled::FastPipeline<TernarySsm>,
+    ) {
+        let baseline = self
+            .baseline
+            .get_or_insert_with(|| modeled::Pipeline::new(Order1::new()));
+        let fast = self
+            .fast_ssm
+            .get_or_insert_with(|| modeled::FastPipeline::new(TernarySsm::new(weights.clone())));
+        (baseline, fast)
     }
 }
 
