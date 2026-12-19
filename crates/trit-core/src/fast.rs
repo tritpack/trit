@@ -6,10 +6,16 @@ use trit_rans::byte_rans::{decode_bytes, encode_bytes};
 
 use crate::{MAX_CHUNK_LOG2, invalid};
 
-const HASH_SIZE: usize = 1 << 16;
+const HASH_BITS: u32 = 16;
+const POS_MASK: u32 = (1 << MAX_CHUNK_LOG2) - 1;
 const MIN_MATCH: usize = 4;
+const HASH_MATCH: usize = 6;
+const HASH_MASK: u64 = (1 << (HASH_MATCH * 8)) - 1;
+const PROBE_BYTES: usize = size_of::<u64>();
+const LAZY_LIMIT: usize = 9;
 const HEADER_LEN: usize = 7 * size_of::<u32>();
 
+#[derive(Default)]
 pub(crate) struct FastEncoder {
     hash_table: Vec<u32>,
     literals: Vec<u8>,
@@ -17,19 +23,6 @@ pub(crate) struct FastEncoder {
     ml_codes: Vec<u8>,
     of_codes: Vec<u8>,
     extra_bits: Vec<u8>,
-}
-
-impl Default for FastEncoder {
-    fn default() -> Self {
-        Self {
-            hash_table: vec![u32::MAX; HASH_SIZE],
-            literals: Vec::new(),
-            ll_codes: Vec::new(),
-            ml_codes: Vec::new(),
-            of_codes: Vec::new(),
-            extra_bits: Vec::new(),
-        }
-    }
 }
 
 impl FastEncoder {
@@ -59,7 +52,10 @@ impl FastEncoder {
     }
 
     fn parse(&mut self, raw: &[u8]) {
-        self.hash_table.fill(u32::MAX);
+        let hash_bits = raw.len().max(256).ilog2().min(HASH_BITS);
+        let hash_shift = 32 - hash_bits;
+        self.hash_table.clear();
+        self.hash_table.resize(1 << hash_bits, 0);
         self.literals.clear();
         self.ll_codes.clear();
         self.ml_codes.clear();
@@ -71,23 +67,34 @@ impl FastEncoder {
             count: 0,
         };
         let (mut anchor, mut pos, mut no_match) = (0, 0, 0);
-        while pos + MIN_MATCH <= raw.len() {
-            let word = u32::from_le_bytes(raw[pos..pos + MIN_MATCH].try_into().unwrap());
-            let hash = (word.wrapping_mul(0x9E37_79B1) >> 16) as usize;
-            let prev = self.hash_table[hash] as usize;
-            self.hash_table[hash] = pos as u32;
-            if prev < pos && raw[prev..prev + MIN_MATCH] == word.to_le_bytes() {
-                let matched = MIN_MATCH + match_tail(raw, prev + MIN_MATCH, pos + MIN_MATCH);
+        let scan_end = raw.len().saturating_sub(PROBE_BYTES - 1);
+        while pos < scan_end {
+            if let Some(mut matched) =
+                find_match::<false>(&mut self.hash_table, hash_shift, raw, pos)
+            {
+                if matched.len < LAZY_LIMIT
+                    && pos + 1 < scan_end
+                    && let Some(next) =
+                        find_match::<true>(&mut self.hash_table, hash_shift, raw, pos + 1)
+                    && next.len > matched.len + 1
+                {
+                    pos += 1;
+                    matched = next;
+                }
+                let offset = pos - matched.prev;
+                while pos > anchor && pos > offset && raw[pos - offset - 1] == raw[pos - 1] {
+                    pos -= 1;
+                    matched.len += 1;
+                }
                 self.literals.extend_from_slice(&raw[anchor..pos]);
                 self.ll_codes
                     .push(encode_length(pos - anchor, 16, &mut bits));
                 self.ml_codes
-                    .push(encode_length(matched - MIN_MATCH, 32, &mut bits));
-                let offset = pos - prev;
+                    .push(encode_length(matched.len - MIN_MATCH, 32, &mut bits));
                 let b = offset.ilog2();
                 self.of_codes.push(b as u8);
                 bits.put(offset - (1 << b), b);
-                pos += matched;
+                pos += matched.len;
                 anchor = pos;
                 no_match = 0;
             } else {
@@ -98,6 +105,46 @@ impl FastEncoder {
         bits.finish();
         self.literals.extend_from_slice(&raw[anchor..]);
     }
+}
+
+struct Match {
+    prev: usize,
+    len: usize,
+}
+
+#[inline]
+fn find_match<const LAZY: bool>(
+    table: &mut [u32],
+    hash_shift: u32,
+    raw: &[u8],
+    pos: usize,
+) -> Option<Match> {
+    let word = u64::from_le_bytes(*raw[pos..].first_chunk::<PROBE_BYTES>().unwrap());
+    let hash = (((word & HASH_MASK).wrapping_mul(0x9e37_79b1_85eb_ca87)) >> 32) as u32;
+    // the unused position bits hold a fingerprint to avoid touching history on misses.
+    let tag = hash << HASH_BITS & !POS_MASK;
+    let entry = std::mem::replace(
+        &mut table[(hash >> hash_shift) as usize],
+        tag | (pos as u32 + 1),
+    );
+    // untag and unbias in one check, rejecting both empty slots and other tags.
+    let index = (entry ^ tag).wrapping_sub(1);
+    if index >= POS_MASK {
+        return None;
+    }
+    let prev = index as usize;
+    let diff = u64::from_le_bytes(*raw[prev..].first_chunk::<PROBE_BYTES>().unwrap()) ^ word;
+    // a lazy match must cover at least eight bytes to beat even a six-byte match.
+    let mask = if LAZY { u64::MAX } else { HASH_MASK };
+    if diff & mask != 0 {
+        return None;
+    }
+    let len = if diff == 0 {
+        PROBE_BYTES + match_tail(raw, prev + PROBE_BYTES, pos + PROBE_BYTES)
+    } else {
+        (diff.trailing_zeros() >> 3) as usize
+    };
+    Some(Match { prev, len })
 }
 
 fn match_tail(raw: &[u8], prev: usize, pos: usize) -> usize {
@@ -112,7 +159,11 @@ fn match_tail(raw: &[u8], prev: usize, pos: usize) -> usize {
         b = rest;
         a = &a[8..];
     }
-    raw.len() - pos - b.len() + a.iter().zip(b).take_while(|(x, y)| x == y).count()
+    let mut tail = 0;
+    while tail < b.len() && a[tail] == b[tail] {
+        tail += 1;
+    }
+    raw.len() - pos - b.len() + tail
 }
 
 struct BitWriter<'a> {
@@ -151,7 +202,7 @@ fn encode_length(value: usize, limit: usize, bits: &mut BitWriter<'_>) -> u8 {
 
 struct BitReader<'a> {
     bytes: &'a [u8],
-    buf: u32,
+    buf: u64,
     count: u32,
 }
 
@@ -160,14 +211,22 @@ impl BitReader<'_> {
         if width > u32::from(MAX_CHUNK_LOG2) {
             return Err(invalid("invalid fast chunk sequence code"));
         }
-        while self.count < width {
-            let (&byte, rest) = self
-                .bytes
-                .split_first()
-                .ok_or_else(|| invalid("truncated fast chunk extra bits"))?;
-            self.bytes = rest;
-            self.buf |= u32::from(byte) << self.count;
-            self.count += 8;
+        if self.count < width {
+            if let Some((word, rest)) = self.bytes.split_first_chunk::<4>() {
+                self.bytes = rest;
+                self.buf |= u64::from(u32::from_le_bytes(*word)) << self.count;
+                self.count += 32;
+            } else {
+                while self.count < width {
+                    let (&byte, rest) = self
+                        .bytes
+                        .split_first()
+                        .ok_or_else(|| invalid("truncated fast chunk extra bits"))?;
+                    self.bytes = rest;
+                    self.buf |= u64::from(byte) << self.count;
+                    self.count += 8;
+                }
+            }
         }
         let base = 1 << width;
         let value = base | (self.buf & (base - 1));
@@ -260,7 +319,7 @@ pub(crate) fn decode(payload: &[u8], raw: &mut [u8]) -> io::Result<()> {
     if literals.len() != raw.len() - dst {
         return Err(invalid("invalid fast chunk trailing literals"));
     }
-    if !bits.bytes.is_empty() || bits.buf != 0 {
+    if !bits.bytes.is_empty() || bits.count >= 8 || bits.buf != 0 {
         return Err(invalid("unused fast chunk extra bits"));
     }
     raw[dst..].copy_from_slice(literals);
@@ -281,5 +340,26 @@ fn copy_match(raw: &mut [u8], src: usize, dst: usize, len: usize, offset: usize)
             raw.copy_within(dst..dst + step, dst + copied);
             copied += step;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_probe_distinguishes_short_matches_from_lazy_candidates() {
+        let raw = b"abcdefX!abcdefY!abcdefX!";
+        let mut table = [0; 1 << 8];
+        assert!(find_match::<false>(&mut table, 24, raw, 0).is_none());
+        assert!(find_match::<true>(&mut table, 24, raw, 8).is_none());
+
+        let matched = find_match::<false>(&mut table, 24, raw, 16).unwrap();
+        assert_eq!((matched.prev, matched.len), (8, 6));
+
+        table.fill(0);
+        assert!(find_match::<false>(&mut table, 24, raw, 0).is_none());
+        let matched = find_match::<true>(&mut table, 24, raw, 16).unwrap();
+        assert_eq!((matched.prev, matched.len), (0, 8));
     }
 }
