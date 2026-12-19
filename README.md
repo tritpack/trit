@@ -60,6 +60,9 @@ identical archives at every thread count.
 `--weights model.tssm` tries a custom model instead of the one bundled with
 `--best`. if any chunk uses the custom model, decoding requires the same
 weights file. archives that use the bundled model decode without extra flags.
+both modes skip the ssm candidate if the first 8 kib of a chunk looks
+incompressible, and still choose between baseline and stored. this does not
+change decoding or the archive format.
 
 ## read more
 

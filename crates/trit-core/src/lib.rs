@@ -2,6 +2,7 @@
 
 mod fast;
 mod modeled;
+mod probe;
 
 use std::{
     fs::File,
@@ -97,9 +98,10 @@ pub fn compress_with_threads(
     compress_inner(input, output, chunk_log2, threads, None)
 }
 
-/// Tries both baseline and SSM modeling for every chunk. The smallest payload
-/// wins, preferring stored, then baseline, then SSM on ties. The archive
-/// references the external weights only if an SSM chunk is emitted.
+/// Tries baseline modeling for every chunk and SSM modeling unless a prefix
+/// probe suggests the chunk is incompressible. The smallest payload wins,
+/// preferring stored, then baseline, then SSM on ties. The archive references
+/// the external weights only if an SSM chunk is emitted.
 pub fn compress_with_weights(
     input: impl Read,
     output: impl Write,
@@ -456,9 +458,10 @@ fn decompress_inner(
                     .ssm(matching_weights.unwrap())
                     .decode(&job.payload, &mut job.chunk),
                 FAST_LZ_RANS => fast::decode(&job.payload, &mut job.chunk),
-                FAST_SSM_MODELED => lane
-                    .fast_ssm(matching_weights.unwrap())
-                    .decode(&job.payload, &mut job.chunk),
+                FAST_SSM_MODELED => {
+                    let (baseline, fast_ssm) = lane.fast_ssm(matching_weights.unwrap());
+                    fast_ssm.decode(baseline, &job.payload, &mut job.chunk)
+                }
                 BATCH_SSM_MODELED => modeled::BatchPipeline::new(batch_weights.as_ref().unwrap())
                     .decode(&job.payload, &mut job.chunk),
                 _ => Ok(()),
@@ -599,6 +602,8 @@ impl Lane {
         options: Option<(SsmMode, &SsmWeights)>,
         batch_weights: Option<&BatchedSsmWeights>,
     ) -> (u8, Vec<u8>) {
+        let batch = options.is_some_and(|(mode, _)| matches!(mode, SsmMode::Batch));
+        let options = options.filter(|_| !probe::likely_incompressible(raw));
         let mut probabilities = std::mem::take(&mut self.probabilities);
         let (baseline, ssm) = match options {
             Some((SsmMode::Batch, _)) => {
@@ -606,6 +611,7 @@ impl Lane {
                     modeled::BatchPipeline::new(batch_weights.unwrap()).encode(raw);
                 (baseline, Some((BATCH_SSM_MODELED, batched)))
             }
+            None if batch => (modeled::encode_baseline_bounded(raw), None),
             options => {
                 let baseline = self.baseline().encode(raw, &mut probabilities);
                 let ssm = options.map(|(mode, weights)| {
@@ -642,9 +648,20 @@ impl Lane {
             .get_or_insert_with(|| modeled::Pipeline::new(TernarySsm::new(weights.clone())))
     }
 
-    fn fast_ssm(&mut self, weights: &SsmWeights) -> &mut modeled::FastPipeline<TernarySsm> {
-        self.fast_ssm
-            .get_or_insert_with(|| modeled::FastPipeline::new(TernarySsm::new(weights.clone())))
+    fn fast_ssm(
+        &mut self,
+        weights: &SsmWeights,
+    ) -> (
+        &mut modeled::Pipeline<Order1>,
+        &mut modeled::FastPipeline<TernarySsm>,
+    ) {
+        let baseline = self
+            .baseline
+            .get_or_insert_with(|| modeled::Pipeline::new(Order1::new()));
+        let fast = self
+            .fast_ssm
+            .get_or_insert_with(|| modeled::FastPipeline::new(TernarySsm::new(weights.clone())));
+        (baseline, fast)
     }
 }
 
