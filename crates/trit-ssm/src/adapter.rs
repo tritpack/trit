@@ -13,9 +13,9 @@ use crate::{BitCtx, BitModel, BytePredictor};
 /// [`BytePredictor::update`] runs once the eighth bit is known.
 pub struct ByteToBit<P> {
     predictor: P,
-    /// Heap-ordered node masses: `mass[256 + b]` is the frequency of byte
-    /// `b`, `mass[n] = mass[2n] + mass[2n + 1]`, and `mass[1] = 65536`.
-    mass: [u32; 512],
+    /// heap-ordered internal node masses, with the byte frequencies as leaves.
+    mass: [u32; 256],
+    leaves: crate::Dist256,
     /// Bits of the current byte seen so far, behind a leading one.
     partial: u32,
     fresh: bool,
@@ -25,7 +25,8 @@ impl<P: BytePredictor> ByteToBit<P> {
     pub fn new(predictor: P) -> Self {
         Self {
             predictor,
-            mass: [0; 512],
+            mass: [0; 256],
+            leaves: [0; 256],
             partial: 1,
             fresh: false,
         }
@@ -53,10 +54,11 @@ impl<P: BytePredictor> ByteToBit<P> {
     fn load_distribution(&mut self) {
         let dist = self.predictor.predict();
         debug_assert!(crate::is_valid_dist(dist));
-        for (leaf, &freq) in self.mass[256..].iter_mut().zip(dist) {
-            *leaf = u32::from(freq);
+        self.leaves = *dist;
+        for (parent, &[a, b]) in self.mass[128..].iter_mut().zip(dist.as_chunks::<2>().0) {
+            *parent = u32::from(a) + u32::from(b);
         }
-        let mut width = 128;
+        let mut width = 64;
         while width > 0 {
             // Level `width..2 * width` sums its children in `2 * width..4 * width`.
             let (parents, children) = self.mass.split_at_mut(2 * width);
@@ -70,6 +72,7 @@ impl<P: BytePredictor> ByteToBit<P> {
 }
 
 impl<P: BytePredictor> BitModel for ByteToBit<P> {
+    #[inline]
     fn p1(&mut self, ctx: &BitCtx) -> u16 {
         debug_assert_eq!(
             (1u32 << ctx.bits_seen) | u32::from(ctx.prefix),
@@ -81,7 +84,11 @@ impl<P: BytePredictor> BitModel for ByteToBit<P> {
         }
         let node_index = (self.partial & 0xFF) as usize;
         let node = self.mass[node_index];
-        let ones = self.mass[2 * node_index + 1];
+        let ones = if node_index < 128 {
+            self.mass[2 * node_index + 1]
+        } else {
+            u32::from(self.leaves[(2 * node_index + 1) & 255])
+        };
         clamp_prob((ones * u32::from(PROB_ONE) + node / 2) / node)
     }
 

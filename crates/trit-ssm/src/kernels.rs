@@ -18,13 +18,11 @@ mod x86 {
     use crate::ternary::requant;
 
     #[target_feature(enable = "avx2")]
-    pub(super) fn order1(counts: &[u16; 256], dist: &mut [u16; 256], m: u64) {
+    pub(super) fn order1(counts: &[u16; 256], dist: &mut [u16; 256], m: u64, best: usize) {
         let lo = _mm256_set1_epi64x(m as u32 as i64);
         let hi = _mm256_set1_epi64x((m >> 32) as i64);
         let one = _mm256_set1_epi32(1);
         let mut sum = _mm256_setzero_si256();
-        let mut best = sum;
-        let mut ids = _mm256_setr_epi32(255, 254, 253, 252, 251, 250, 249, 248);
         // SAFETY: loads and stores cover exactly one eight-element block.
         unsafe {
             for (counts, dist) in counts
@@ -34,8 +32,6 @@ mod x86 {
                 .zip(dist.as_chunks_mut::<8>().0)
             {
                 let c = _mm256_cvtepu16_epi32(_mm_loadu_si128(counts.as_ptr().cast()));
-                best = _mm256_max_epi32(best, _mm256_or_si256(_mm256_slli_epi32::<8>(c), ids));
-                ids = _mm256_sub_epi32(ids, _mm256_set1_epi32(8));
                 let scale = |x| {
                     // Shift the exact product in two stages so its two
                     // factors fit the widening AVX2 multiply.
@@ -54,11 +50,8 @@ mod x86 {
                 _mm_storeu_si128(dist.as_mut_ptr().cast(), packed);
             }
             let mut totals = [0i32; 8];
-            let mut keys = [0i32; 8];
             _mm256_storeu_si256(totals.as_mut_ptr().cast(), sum);
-            _mm256_storeu_si256(keys.as_mut_ptr().cast(), best);
-            let argmax = 255 - (keys.into_iter().max().unwrap() & 255) as usize;
-            dist[argmax] += (65536 - totals.into_iter().sum::<i32>()) as u16;
+            dist[best] += (65536 - totals.into_iter().sum::<i32>()) as u16;
         }
     }
 
@@ -338,17 +331,17 @@ mod x86 {
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86::requant4;
 
-pub(crate) fn order1(counts: &[u16; 256], dist: &mut [u16; 256], m: u64) -> bool {
+pub(crate) fn order1(counts: &[u16; 256], dist: &mut [u16; 256], m: u64, best: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: runtime AVX2 detection above.
         #[allow(unsafe_code)]
         unsafe {
-            x86::order1(counts, dist, m);
+            x86::order1(counts, dist, m, best);
         }
         return true;
     }
-    let _ = (counts, dist, m);
+    let _ = (counts, dist, m, best);
     false
 }
 

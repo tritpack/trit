@@ -127,6 +127,11 @@ impl RansEncoder {
         );
     }
 
+    /// length if the stream were finished now, including the 4-byte state.
+    pub fn encoded_len(&self) -> usize {
+        self.bytes.len() + 4
+    }
+
     /// Flush the little-endian state and return the forward-reading stream.
     pub fn finish(mut self) -> Vec<u8> {
         self.bytes
