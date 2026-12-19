@@ -1,9 +1,6 @@
 //! Static byte rANS with four interleaved states and one renormalization stream.
 
-use super::{
-    Error, LOWER, PROB_BITS, TOTAL, UPPER, decode_get, decode_renorm, decode_step, encode_put,
-    encode_renorm,
-};
+use super::{Error, LOWER, PROB_BITS, RECIPROCALS, TOTAL, UPPER, decode_get, decode_renorm};
 
 const CONSTANT: u8 = 0;
 const RAW: u8 = 1;
@@ -59,9 +56,40 @@ fn normalize(input: &[u8]) -> ([u32; ALPHABET], usize) {
     (freqs, num_symbols)
 }
 
-#[inline]
-fn encode_symbol(state: u32, (start, freq): (u32, u32), bytes: &mut Vec<u8>) -> u32 {
-    encode_put(encode_renorm(state, freq, bytes), start, freq)
+#[derive(Clone, Copy, Default)]
+struct EncodeRange {
+    reciprocal: u64,
+    limit: u32,
+    start: u16,
+    freq: u16,
+}
+
+impl EncodeRange {
+    fn new(start: u32, freq: u32) -> Self {
+        let reciprocal = if freq == 1 {
+            u64::MAX
+        } else {
+            RECIPROCALS[freq as usize] - 1
+        };
+        Self {
+            reciprocal,
+            limit: ((LOWER >> PROB_BITS) << 8) * freq,
+            start: start as u16,
+            freq: freq as u16,
+        }
+    }
+
+    #[inline]
+    fn encode(self, mut state: u32, bytes: &mut Vec<u8>) -> u32 {
+        while state >= self.limit {
+            bytes.push(state as u8);
+            state >>= 8;
+        }
+        // rounding the reciprocal down and the state up gives exact division,
+        // including at frequency one.
+        let quotient = ((u128::from(self.reciprocal) * u128::from(state + 1)) >> 64) as u32;
+        (quotient << PROB_BITS) + (state - quotient * u32::from(self.freq)) + u32::from(self.start)
+    }
 }
 
 /// Encode a byte slice, using no payload for empty input, two bytes for a
@@ -80,7 +108,7 @@ pub fn encode_bytes(input: &[u8]) -> Vec<u8> {
         bytes.push(RANS);
         bytes.push((num_symbols - 1) as u8);
         let mut start = 0;
-        let mut ranges = [(0, 0); ALPHABET];
+        let mut ranges = [EncodeRange::default(); ALPHABET];
         for (sym, freq) in freqs.into_iter().enumerate() {
             if freq == 0 {
                 continue;
@@ -91,7 +119,7 @@ pub fn encode_bytes(input: &[u8]) -> Vec<u8> {
                 bytes.push(0x80 | (stored >> 8) as u8);
             }
             bytes.push(stored as u8);
-            ranges[sym] = (start, freq);
+            ranges[sym] = EncodeRange::new(start, freq);
             start += freq;
         }
         let states_offset = bytes.len();
@@ -101,14 +129,14 @@ pub fn encode_bytes(input: &[u8]) -> Vec<u8> {
             let mut states = [LOWER; 4];
             let (chunks, tail) = input.as_chunks::<4>();
             for (state, &sym) in states.iter_mut().zip(tail).rev() {
-                *state = encode_symbol(*state, ranges[usize::from(sym)], &mut bytes);
+                *state = ranges[usize::from(sym)].encode(*state, &mut bytes);
             }
             let [a, b, c, d] = &mut states;
             for &[w, x, y, z] in chunks.iter().rev() {
-                *d = encode_symbol(*d, ranges[usize::from(z)], &mut bytes);
-                *c = encode_symbol(*c, ranges[usize::from(y)], &mut bytes);
-                *b = encode_symbol(*b, ranges[usize::from(x)], &mut bytes);
-                *a = encode_symbol(*a, ranges[usize::from(w)], &mut bytes);
+                *d = ranges[usize::from(z)].encode(*d, &mut bytes);
+                *c = ranges[usize::from(y)].encode(*c, &mut bytes);
+                *b = ranges[usize::from(x)].encode(*b, &mut bytes);
+                *a = ranges[usize::from(w)].encode(*a, &mut bytes);
             }
             if bytes.len() < input.len() {
                 for (dst, state) in bytes[states_offset..renorm_offset]
@@ -161,7 +189,10 @@ fn read_table(bytes: &mut &[u8]) -> Result<[u32; TOTAL as usize], Error> {
         let slots = table
             .get_mut(start as usize..end as usize)
             .ok_or(Error::Corrupt)?;
-        slots.fill((stored << (PROB_BITS + 8)) | (start << 8) | u32::from(sym));
+        let entry = (stored << (PROB_BITS + 8)) | u32::from(sym);
+        for (delta, slot) in slots.iter_mut().enumerate() {
+            *slot = entry | ((delta as u32) << 8);
+        }
         start = end;
     }
     if start != TOTAL {
@@ -171,16 +202,34 @@ fn read_table(bytes: &mut &[u8]) -> Result<[u32; TOTAL as usize], Error> {
 }
 
 #[inline]
+fn decode_entry(state: &mut u32, table: &[u32; TOTAL as usize]) -> u8 {
+    let entry = table[decode_get(*state) as usize];
+    let delta = (entry >> 8) & (TOTAL - 1);
+    let freq = (entry >> (PROB_BITS + 8)) + 1;
+    *state = freq * (*state >> PROB_BITS) + delta;
+    entry as u8
+}
+
+#[inline]
 fn decode_symbol(
     state: &mut u32,
     table: &[u32; TOTAL as usize],
     bytes: &mut &[u8],
 ) -> Result<u8, Error> {
-    let entry = table[decode_get(*state) as usize];
-    let start = (entry >> 8) & (TOTAL - 1);
-    let freq = (entry >> (PROB_BITS + 8)) + 1;
-    *state = decode_renorm(decode_step(*state, start, freq), bytes)?;
-    Ok(entry as u8)
+    let sym = decode_entry(state, table);
+    *state = decode_renorm(*state, bytes)?;
+    Ok(sym)
+}
+
+#[inline]
+fn renorm_buffered(state: &mut u32, buffer: &mut u64) -> usize {
+    // a normalized state contributes at least lower / total, so two bytes suffice.
+    let count = usize::from(*state < LOWER) + usize::from(*state < (LOWER >> 8));
+    let bits = count * 8;
+    let next = u32::from((*buffer as u16).swap_bytes()) >> (16 - bits);
+    *state = (*state << bits) | next;
+    *buffer >>= bits;
+    count
 }
 
 fn decode_rans(mut bytes: &[u8], output: &mut [u8]) -> Result<(), Error> {
@@ -197,10 +246,23 @@ fn decode_rans(mut bytes: &[u8], output: &mut [u8]) -> Result<(), Error> {
     let (chunks, tail) = output.as_chunks_mut::<4>();
     let [a, b, c, d] = &mut states;
     for [w, x, y, z] in chunks {
-        *w = decode_symbol(a, &table, &mut bytes)?;
-        *x = decode_symbol(b, &table, &mut bytes)?;
-        *y = decode_symbol(c, &table, &mut bytes)?;
-        *z = decode_symbol(d, &table, &mut bytes)?;
+        if let Some(word) = bytes.first_chunk::<8>() {
+            *w = decode_entry(a, &table);
+            *x = decode_entry(b, &table);
+            *y = decode_entry(c, &table);
+            *z = decode_entry(d, &table);
+            let mut buffer = u64::from_le_bytes(*word);
+            let consumed = renorm_buffered(a, &mut buffer)
+                + renorm_buffered(b, &mut buffer)
+                + renorm_buffered(c, &mut buffer)
+                + renorm_buffered(d, &mut buffer);
+            bytes = &bytes[consumed..];
+        } else {
+            *w = decode_symbol(a, &table, &mut bytes)?;
+            *x = decode_symbol(b, &table, &mut bytes)?;
+            *y = decode_symbol(c, &table, &mut bytes)?;
+            *z = decode_symbol(d, &table, &mut bytes)?;
+        }
     }
     for (dst, state) in tail.iter_mut().zip(&mut states) {
         *dst = decode_symbol(state, &table, &mut bytes)?;
@@ -262,6 +324,25 @@ mod tests {
         assert_eq!(decoded, input);
         assert!(payload.len() <= input.len() + 1);
         payload
+    }
+
+    #[test]
+    fn precomputed_encode_ranges_match_reference() {
+        use crate::{encode_put, encode_renorm};
+
+        let mut want = Vec::new();
+        let mut got = Vec::new();
+        for freq in 1..TOTAL {
+            let start = TOTAL - freq;
+            let range = EncodeRange::new(start, freq);
+            for state in [LOWER, UPPER - 1, range.limit, range.limit - 1] {
+                want.clear();
+                got.clear();
+                let expected = encode_put(encode_renorm(state, freq, &mut want), start, freq);
+                assert_eq!(range.encode(state, &mut got), expected, "frequency {freq}");
+                assert_eq!(got, want, "frequency {freq}");
+            }
+        }
     }
 
     #[test]

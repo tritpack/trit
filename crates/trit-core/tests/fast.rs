@@ -59,6 +59,24 @@ fn fixtures_round_trip_and_choose_expected_modes() {
 }
 
 #[test]
+fn decodes_v1_3_archive_from_previous_encoder() {
+    let raw = fixtures::fast_ssm_records();
+    let archive = include_bytes!("v13-records.trit");
+    assert_eq!(archive[HEADER + 4], 3);
+    round_trip(&raw.as_bytes()[..1024], archive, 1);
+}
+
+#[test]
+fn v1_3_encoder_matches_golden_hash() {
+    let raw = fixtures::fast_ssm_records();
+    let archive = encode(&raw.as_bytes()[..1024], DEFAULT_FAST_CHUNK_LOG2, 1);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&archive)),
+        "d11a24125bf89f944a7cc30419d82f95e55e408169ed2ba092fe562325c10235"
+    );
+}
+
+#[test]
 fn thread_counts_write_identical_archives_at_multiple_chunk_sizes() {
     let mut raw = fixtures::seeded_bytes(16_000);
     raw.extend(b"literals, matches, and chunk boundaries.".repeat(4_000));
@@ -221,6 +239,7 @@ fn rejects_truncated_archives_and_invalid_mode_three_streams() {
         (1, 33, 0, &[], "truncated fast chunk extra bits"),
         (1, 33, 0, &[0x88], "unused fast chunk extra bits"),
         (1, 33, 0, &[8, 0], "unused fast chunk extra bits"),
+        (1, 33, 0, &[8, 0, 0, 0], "unused fast chunk extra bits"),
         (1, 34, 0, &[8], "match length"),
         (1, 32, 0, &[8], "trailing literals"),
         (1, 33, 255, &[8], "sequence code"),
