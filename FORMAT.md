@@ -1,12 +1,12 @@
-# .trit format, version 1.4
+# .trit format, version 1.5
 
 All framing integers are unsigned and big-endian, with no alignment or padding.
-Readers accept major 1, minor 0 through 4. Versions 1.0 and 1.1 apply the same
+Readers accept major 1, minor 0 through 5. Versions 1.0 and 1.1 apply the same
 mode rules, including baseline modeled mode under a 1.0 header. Historical 1.0
 writers emitted only stored chunks. The byte LZ77 writer always emits 1.3, even for
 empty or all-stored archives. The baseline and weights-enabled writers emit
 1.1 unless the archive contains at least one SSM-modeled chunk, in which case
-they emit 1.2. The `--best` writer emits 1.4 if a chunk selects fast SSM,
+they emit 1.2. The `--best` writer emits 1.5 if a chunk selects batched SSM,
 otherwise it emits the same 1.1 archive as the baseline writer.
 
 ## Header (46 bytes)
@@ -14,11 +14,11 @@ otherwise it emits the same 1.1 archive as the baseline writer.
 | Field | Bytes | Value |
 | --- | ---: | --- |
 | Magic | 4 | ASCII `TRIT` |
-| Major, minor | 2 | One byte each: 1, then 0–4 |
-| Flags | 2 | Zero in 1.0 and 1.1; `SSM_FLAG = 1` in 1.2; `FAST_FLAG = 2` in 1.3; `FAST_SSM_FLAG = 4` in 1.4 |
+| Major, minor | 2 | One byte each: 1, then 0–5 |
+| Flags | 2 | Zero in 1.0 and 1.1; `SSM_FLAG = 1` in 1.2; `FAST_FLAG = 2` in 1.3; `FAST_SSM_FLAG = 4` in 1.4; `BATCH_SSM_FLAG = 8` in 1.5 |
 | Chunk log2 | 1 | Maximum chunk size is `2^chunk_log2` bytes (0–22); `DEFAULT_FAST_CHUNK_LOG2 = 20` (1 MiB) for byte LZ77, 22 (4 MiB) otherwise |
-| Model ID | 1 | 1 (ternary micro-SSM arch v1) in 1.2 and 1.4; zero otherwise |
-| Weights hash | 32 | SHA-256 of the whole external `.tssm` file in 1.2 and 1.4; all zero otherwise |
+| Model ID | 1 | 1 (ternary micro-SSM arch v1) in 1.2, 1.4 and 1.5; zero otherwise |
+| Weights hash | 32 | SHA-256 of the whole external or bundled `.tssm` file in 1.2, 1.4 and 1.5; all zero otherwise |
 | Header CRC32C | 4 | CRC32C (Castagnoli) of the preceding 42 bytes |
 
 ## Chunk (repeated)
@@ -26,10 +26,10 @@ otherwise it emits the same 1.1 archive as the baseline writer.
 | Field | Bytes | Value |
 | --- | ---: | --- |
 | Raw length | 4 | 1 to the maximum chunk size, inclusive |
-| Mode | 1 | 0 for stored; 1 for baseline modeled; 2 for SSM-modeled; 3 for byte LZ77 + rANS; 4 for fast SSM |
+| Mode | 1 | 0 for stored; 1 for baseline modeled; 2 for SSM-modeled; 3 for byte LZ77 + rANS; 4 for fast SSM; 5 for batched SSM |
 | Payload length | 4 | Equal to raw length for stored; nonzero and less than raw length otherwise |
 | Raw CRC32C | 4 | CRC32C of the uncompressed chunk |
-| Payload | Payload length | Unmodified bytes for mode 0; binary rANS for modes 1, 2 and 4; sequence payload below for mode 3 |
+| Payload | Payload length | Unmodified bytes for mode 0; binary rANS for modes 1, 2 and 4; sequence payload below for mode 3; four binary rANS streams for mode 5 |
 
 The encoder fills each chunk to its maximum size except for the last.
 Readers also accept shorter intermediate chunks.
@@ -134,10 +134,30 @@ probabilities, rounded up. Update the anchor on every bit and also
 counter `s` when `s != 8`. Counters start at probability 32768 on a 16-bit
 scale, with count zero; they use the order-2 counter update rule (limit 30).
 The mode-1 models and mixer predict and update on every bit.
-The writer uses a bundled D=32, L=1, expand=1 model and chooses the smallest
+The 1.4 writer used a bundled D=32, L=1, expand=1 model and chose the smallest
 of modes 0, 1 and 4 for each chunk, preferring the lower mode number on ties.
 Mode 4 requires a 1.4 header and matching weights. Modes 2 and 3 are not
 valid in a 1.4 archive. Modes 0 and 1 retain their baseline rules.
+
+## Mode 5: four-stream batched SSM
+
+Divide the raw chunk into four contiguous streams. Stream `i` (0–3) has
+`floor(raw_len/4) + (i < raw_len mod 4)` bytes. Each starts at byte index
+zero with independent model, APM, match, and rANS state, using the mode-4
+prediction and update rules and the same bundled checkpoint. Implementations
+can schedule the streams together for SIMD without changing their predictions.
+Each stream uses a match table of 2^20 end offsets: rotate the suffix hash
+left by 20 and mask the low 20 bits. All other match rules are unchanged.
+
+The payload starts with three big-endian u32 lengths (streams 0–2); the
+remaining payload after those three streams belongs to stream 3. The four
+mode-4 binary-rANS streams are concatenated in order, each including its own
+four-byte rANS state. Each must terminate exactly at its own boundary.
+
+Mode 5 requires a 1.5 header with flag 8, model ID 1, and matching weights.
+Modes 2–4 are invalid in 1.5; modes 0 and 1 are unchanged and still model a
+whole chunk. The writer selects the smallest of modes 0, 1 and 5, preferring
+lower modes on ties.
 
 ## Trailer (41 bytes)
 

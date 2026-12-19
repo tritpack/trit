@@ -42,6 +42,10 @@ impl<P: BytePredictor> ByteToBit<P> {
         &self.predictor
     }
 
+    pub fn predictor_mut(&mut self) -> &mut P {
+        &mut self.predictor
+    }
+
     pub fn into_inner(self) -> P {
         self.predictor
     }

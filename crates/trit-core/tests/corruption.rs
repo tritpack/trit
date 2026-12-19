@@ -44,7 +44,7 @@ fn rejects_unsupported_headers_even_with_a_valid_crc() {
     for (index, value, reason) in [
         (0, b'X', "magic"),
         (4, 2, "version"),
-        (5, 5, "version"),
+        (5, 6, "version"),
         (7, 1, "flags"),
         (8, MAX_CHUNK_LOG2 + 1, "chunk_log2"),
         (9, 1, "model ID"),
@@ -66,6 +66,7 @@ fn refuses_invalid_lengths_and_modes_before_reading_payload() {
         (4, &[2], "chunk mode"),
         (4, &[3], "chunk mode"),
         (4, &[4], "chunk mode"),
+        (4, &[5], "chunk mode"),
         (5, &[0xff; 4], "chunk lengths"),
     ] {
         let mut bytes = archive();

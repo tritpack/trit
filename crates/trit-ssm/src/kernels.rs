@@ -18,7 +18,52 @@ mod x86 {
     use crate::ternary::requant;
 
     #[target_feature(enable = "avx2")]
-    unsafe fn requant4(acc: __m128i, y: &mut [i16], m: u16, s: u8) {
+    pub(super) fn order1(counts: &[u16; 256], dist: &mut [u16; 256], m: u64) {
+        let lo = _mm256_set1_epi64x(m as u32 as i64);
+        let hi = _mm256_set1_epi64x((m >> 32) as i64);
+        let one = _mm256_set1_epi32(1);
+        let mut sum = _mm256_setzero_si256();
+        let mut best = sum;
+        let mut ids = _mm256_setr_epi32(255, 254, 253, 252, 251, 250, 249, 248);
+        // SAFETY: loads and stores cover exactly one eight-element block.
+        unsafe {
+            for (counts, dist) in counts
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(dist.as_chunks_mut::<8>().0)
+            {
+                let c = _mm256_cvtepu16_epi32(_mm_loadu_si128(counts.as_ptr().cast()));
+                best = _mm256_max_epi32(best, _mm256_or_si256(_mm256_slli_epi32::<8>(c), ids));
+                ids = _mm256_sub_epi32(ids, _mm256_set1_epi32(8));
+                let scale = |x| {
+                    // Shift the exact product in two stages so its two
+                    // factors fit the widening AVX2 multiply.
+                    let low = _mm256_srli_epi64::<32>(_mm256_mul_epu32(x, lo));
+                    _mm256_srli_epi64::<2>(_mm256_add_epi64(low, _mm256_mul_epu32(x, hi)))
+                };
+                let even = scale(c);
+                let odd = scale(_mm256_srli_epi64::<32>(c));
+                let freq =
+                    _mm256_add_epi32(one, _mm256_or_si256(even, _mm256_slli_epi64::<32>(odd)));
+                sum = _mm256_add_epi32(sum, freq);
+                let packed = _mm_packus_epi32(
+                    _mm256_castsi256_si128(freq),
+                    _mm256_extracti128_si256::<1>(freq),
+                );
+                _mm_storeu_si128(dist.as_mut_ptr().cast(), packed);
+            }
+            let mut totals = [0i32; 8];
+            let mut keys = [0i32; 8];
+            _mm256_storeu_si256(totals.as_mut_ptr().cast(), sum);
+            _mm256_storeu_si256(keys.as_mut_ptr().cast(), best);
+            let argmax = 255 - (keys.into_iter().max().unwrap() & 255) as usize;
+            dist[argmax] += (65536 - totals.into_iter().sum::<i32>()) as u16;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn requant4(acc: __m128i, y: &mut [i16], m: u16, s: u8) {
         let product =
             _mm256_mul_epi32(_mm256_cvtepi32_epi64(acc), _mm256_set1_epi64x(i64::from(m)));
         let bias = if s == 0 { 0 } else { 1i64 << (s - 1) };
@@ -288,6 +333,23 @@ mod x86 {
             *y = sat16(rshr(acc, 16) + rshr(i64::from(skip) * i64::from(x), 12));
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) use x86::requant4;
+
+pub(crate) fn order1(counts: &[u16; 256], dist: &mut [u16; 256], m: u64) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime AVX2 detection above.
+        #[allow(unsafe_code)]
+        unsafe {
+            x86::order1(counts, dist, m);
+        }
+        return true;
+    }
+    let _ = (counts, dist, m);
+    false
 }
 
 pub(crate) fn matvec(w: &[i16], u: &[i16], y: &mut [i16], m: u16, s: u8) -> bool {

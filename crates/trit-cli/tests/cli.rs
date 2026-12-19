@@ -9,10 +9,10 @@ mod fixtures;
 #[test]
 fn best_round_trips_every_fixture_without_decoder_flags() {
     let dir = tempdir().unwrap();
-    for (name, raw) in fixtures::samples()
-        .into_iter()
-        .chain([("fast", fixtures::fast_ssm_records().into_bytes())])
-    {
+    for (name, raw) in fixtures::samples().into_iter().chain([
+        ("fast", fixtures::fast_ssm_records().into_bytes()),
+        ("batch", fixtures::batched_ssm_records()),
+    ]) {
         let source = dir.path().join(name);
         let archive = dir.path().join(format!("{name}.trit"));
         let output = dir.path().join(format!("{name}.out"));
@@ -24,10 +24,10 @@ fn best_round_trips_every_fixture_without_decoder_flags() {
             .arg(&archive)
             .assert()
             .success();
-        if name == "fast" {
+        if name == "batch" {
             let bytes = fs::read(&archive).unwrap();
-            assert_eq!(&bytes[5..8], &[4, 0, 4]);
-            assert_eq!(bytes[50], 4);
+            assert_eq!(&bytes[5..8], &[5, 0, 8]);
+            assert_eq!(bytes[50], 5);
         }
         cargo_bin_cmd!("trit")
             .arg("-d")

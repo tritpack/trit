@@ -43,3 +43,18 @@ pub fn fast_ssm_records() -> String {
     }
     text
 }
+
+#[allow(dead_code)]
+pub fn batched_ssm_records() -> Vec<u8> {
+    let mut seed = 42u32;
+    let mut raw = Vec::new();
+    while raw.len() < 1 << 15 {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        raw.extend(seed.to_le_bytes());
+        raw.extend([0; 5]);
+    }
+    raw.truncate(1 << 15);
+    raw
+}

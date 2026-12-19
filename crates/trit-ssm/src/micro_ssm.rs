@@ -33,7 +33,7 @@ impl<'a, const ENABLED: bool> StageClock<'a, ENABLED> {
     }
 }
 
-fn rmsnorm(u: &[i16], gain: &[i16], out: &mut [i16]) {
+pub(crate) fn rmsnorm(u: &[i16], gain: &[i16], out: &mut [i16]) {
     let ss: i64 = u.iter().map(|&x| i64::from(x) * i64::from(x)).sum();
     let r = isqrt((ss as u64 >> u.len().ilog2()) + 1);
     let inv = (1 << 24) / r;
@@ -61,7 +61,7 @@ fn matvec<const REFERENCE: bool>(m: &crate::ternary::TernaryMatrix, u: &[i16], y
     }
 }
 
-fn conv4(x: i16, past: &[i16; 3], taps: &[i8], bias: i16) -> i16 {
+pub(crate) fn conv4(x: i16, past: &[i16; 3], taps: &[i8], bias: i16) -> i16 {
     let acc = [x, past[0], past[1], past[2]]
         .iter()
         .zip(taps)
@@ -90,12 +90,44 @@ pub struct TernarySsm {
 }
 
 #[derive(Clone)]
-struct Projection {
-    z: [i16; 128],
-    xs: [i16; 128],
-    b: [i16; 16],
-    c: [i16; 16],
-    dtr: [i16; 4],
+pub(crate) struct Projection {
+    pub(crate) z: [i16; 128],
+    pub(crate) xs: [i16; 128],
+    pub(crate) b: [i16; 16],
+    pub(crate) c: [i16; 16],
+    pub(crate) dtr: [i16; 4],
+}
+
+pub(crate) fn first_projections(model: &Tssm) -> Vec<Projection> {
+    let w = model.weights();
+    let c = w.config;
+    let d = usize::from(c.d_model);
+    let e = c.d_inner();
+    let l = &w.layers[0];
+    w.embedding
+        .chunks_exact(d)
+        .map(|embedding| {
+            let mut x = [0; 64];
+            for (x, &v) in x.iter_mut().zip(embedding) {
+                *x = i16::from(v) * 4;
+            }
+            let mut u = [0; 64];
+            rmsnorm(&x[..d], &l.norm, &mut u[..d]);
+            let mut p = Projection {
+                z: [0; 128],
+                xs: [0; 128],
+                b: [0; 16],
+                c: [0; 16],
+                dtr: [0; 4],
+            };
+            l.in_z.matvec(&u[..d], &mut p.z[..e]);
+            l.in_xs.matvec(&u[..d], &mut p.xs[..e]);
+            l.in_b.matvec(&u[..d], &mut p.b);
+            l.in_c.matvec(&u[..d], &mut p.c);
+            l.in_dtr.matvec(&u[..d], &mut p.dtr[..c.heads()]);
+            p
+        })
+        .collect()
 }
 
 impl TernarySsm {
@@ -103,34 +135,7 @@ impl TernarySsm {
     pub fn new(model: Tssm) -> Self {
         let w = model.weights();
         let c = w.config;
-        let d = usize::from(c.d_model);
-        let e = c.d_inner();
-        let l = &w.layers[0];
-        let first = w
-            .embedding
-            .chunks_exact(d)
-            .map(|embedding| {
-                let mut x = [0; 64];
-                for (x, &v) in x.iter_mut().zip(embedding) {
-                    *x = i16::from(v) * 4;
-                }
-                let mut u = [0; 64];
-                rmsnorm(&x[..d], &l.norm, &mut u[..d]);
-                let mut p = Projection {
-                    z: [0; 128],
-                    xs: [0; 128],
-                    b: [0; 16],
-                    c: [0; 16],
-                    dtr: [0; 4],
-                };
-                l.in_z.matvec(&u[..d], &mut p.z[..e]);
-                l.in_xs.matvec(&u[..d], &mut p.xs[..e]);
-                l.in_b.matvec(&u[..d], &mut p.b);
-                l.in_c.matvec(&u[..d], &mut p.c);
-                l.in_dtr.matvec(&u[..d], &mut p.dtr[..c.heads()]);
-                p
-            })
-            .collect();
+        let first = first_projections(&model);
         let silu_wide = w.silu.iter().map(|&x| i32::from(x)).collect();
         let states = w
             .layers

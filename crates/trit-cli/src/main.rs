@@ -31,7 +31,7 @@ struct Args {
     #[arg(long, value_name = "FILE.TSSM")]
     weights: Option<PathBuf>,
 
-    /// Try the embedded fast SSM model. Conflicts with --weights.
+    /// Try the embedded four-stream SSM model. Conflicts with --weights.
     #[arg(long, conflicts_with = "weights")]
     best: bool,
 
