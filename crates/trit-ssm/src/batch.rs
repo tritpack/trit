@@ -165,6 +165,12 @@ impl<'a> BatchedTernarySsm<'a> {
         let heads = config.heads();
         let head_dim = usize::from(config.head_dim);
         let index = bytes.map(|b| usize::from(b.unwrap_or(0)));
+        let active = bytes.map(|b| b.is_some());
+        let lags = self.cursor.map(|cursor| match cursor {
+            0 => [2, 1, 0],
+            1 => [0, 2, 1],
+            _ => [1, 0, 2],
+        });
         let silu = |x: i16| w.silu[((i32::from(x) >> 4).clamp(-2048, 2047) + 2048) as usize];
         let mut x = [[0; 4]; 64];
         for (i, v) in x[..d].iter_mut().enumerate() {
@@ -203,33 +209,31 @@ impl<'a> BatchedTernarySsm<'a> {
             for (i, values) in xs[..e].iter_mut().enumerate() {
                 for (lane, raw) in values.iter_mut().enumerate() {
                     let cursor = self.cursor[lane];
-                    let past =
-                        std::array::from_fn(|k| state.history[(cursor + 2 - k) % 3][i][lane]);
+                    let past = lags[lane].map(|k| state.history[k][i][lane]);
                     let v = silu(conv4(*raw, &past, &l.conv_w[i * 4..i * 4 + 4], l.conv_b[i]));
-                    if bytes[lane].is_some() {
+                    if active[lane] {
                         state.history[cursor][i][lane] = *raw;
                     }
                     *raw = v;
                 }
             }
-            let inactive = bytes.map(|b| b.is_none());
             for (h, &raw) in dtr[..heads].iter().enumerate() {
                 let k = raw
                     .map(|raw| h * 1024 + (rshr(i64::from(raw), 4) + 512).clamp(0, 1023) as usize);
                 let dt = k.map(|k| i64::from(l.dt[k]));
                 let a = std::array::from_fn(|lane| {
-                    if inactive[lane] {
-                        1 << 15
-                    } else {
+                    if active[lane] {
                         i32::from(l.decay[k[lane]])
+                    } else {
+                        1 << 15
                     }
                 });
                 for i in h * head_dim..(h + 1) * head_dim {
                     let dx = std::array::from_fn(|lane| {
-                        if inactive[lane] {
-                            0
-                        } else {
+                        if active[lane] {
                             rshr(dt[lane] * i64::from(xs[i][lane]), 12) as i32
+                        } else {
+                            0
                         }
                     });
                     let acc =

@@ -32,6 +32,33 @@ impl Counter {
         Self { p: 32768, n: 0 }
     }
 
+    #[inline]
+    pub(crate) const fn pack(self) -> [u8; 3] {
+        let [lo, hi] = self.p.to_le_bytes();
+        [lo, hi, self.n]
+    }
+
+    #[inline]
+    pub(crate) const fn unpack([lo, hi, n]: [u8; 3]) -> Self {
+        Self {
+            p: u16::from_le_bytes([lo, hi]),
+            n,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn pack_word(self) -> u32 {
+        (self.p ^ 0x8000) as u32 | ((self.n as u32) << 16)
+    }
+
+    #[inline]
+    pub(crate) const fn unpack_word(word: u32) -> Self {
+        Self {
+            p: word as u16 ^ 0x8000,
+            n: (word >> 16) as u8,
+        }
+    }
+
     /// 12-bit `P(1)` in `1..=4095`.
     #[inline]
     pub const fn p1(self) -> u16 {

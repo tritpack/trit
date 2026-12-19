@@ -423,8 +423,9 @@ fn decompress_inner(
             .is_some_and(|(_, hash)| hash == weights.weights_hash())
     });
     let mut workers = Workers::new(threads)?;
+    let independent_batch = batch_decode_independently();
     let batch_weights = matching_weights
-        .filter(|_| matches!(header.ssm, Some((SsmMode::Batch, _))))
+        .filter(|_| !independent_batch && matches!(header.ssm, Some((SsmMode::Batch, _))))
         .map(|weights| BatchedSsmWeights::new(weights.clone()));
     let mut jobs: Vec<DecodeJob> = Vec::new();
     let mut sha = Sha256::new();
@@ -462,8 +463,15 @@ fn decompress_inner(
                     let (baseline, fast_ssm) = lane.fast_ssm(matching_weights.unwrap());
                     fast_ssm.decode(baseline, &job.payload, &mut job.chunk)
                 }
-                BATCH_SSM_MODELED => modeled::BatchPipeline::new(batch_weights.as_ref().unwrap())
-                    .decode(&job.payload, &mut job.chunk),
+                BATCH_SSM_MODELED if independent_batch => modeled::decode_batch_independently(
+                    matching_weights.unwrap(),
+                    &job.payload,
+                    &mut job.chunk,
+                ),
+                BATCH_SSM_MODELED => {
+                    modeled::BatchPipeline::new(batch_weights.as_ref().unwrap(), job.chunk.len())
+                        .decode(&job.payload, &mut job.chunk)
+                }
                 _ => Ok(()),
             };
         });
@@ -481,6 +489,15 @@ fn decompress_inner(
             return verify_trailer(&mut input, total_len, sha);
         }
     }
+}
+
+fn batch_decode_independently() -> bool {
+    // the single-stream avx2 kernel can reuse one set of adaptive tables.
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        return true;
+    }
+    false
 }
 
 #[derive(Default)]
@@ -602,27 +619,34 @@ impl Lane {
         options: Option<(SsmMode, &SsmWeights)>,
         batch_weights: Option<&BatchedSsmWeights>,
     ) -> (u8, Vec<u8>) {
+        if matches!(options, Some((SsmMode::Batch, _))) {
+            if raw.len() <= modeled::BatchPipeline::MIN_PAYLOAD_LEN
+                || probe::likely_incompressible(raw)
+            {
+                return modeled::encode_best_baseline(raw, raw.len().saturating_sub(1))
+                    .map_or_else(|| (STORED, Vec::new()), |payload| (MODELED, payload));
+            }
+            let (baseline, batched) =
+                modeled::BatchPipeline::new(batch_weights.unwrap(), raw.len()).encode(raw);
+            return if let Some(baseline) = baseline {
+                (MODELED, baseline)
+            } else if batched.len() < raw.len() {
+                (BATCH_SSM_MODELED, batched)
+            } else {
+                (STORED, Vec::new())
+            };
+        }
         let options = options.filter(|_| !probe::likely_incompressible(raw));
         let mut probabilities = std::mem::take(&mut self.probabilities);
-        let (baseline, ssm) = match options {
-            Some((SsmMode::Batch, _)) => {
-                let (baseline, batched) =
-                    modeled::BatchPipeline::new(batch_weights.unwrap()).encode(raw);
-                (baseline, Some((BATCH_SSM_MODELED, batched)))
-            }
-            options => {
-                let baseline = self.baseline().encode(raw, &mut probabilities);
-                let ssm = options.map(|(mode, weights)| {
-                    let payload = match mode {
-                        SsmMode::Full => self.ssm(weights).encode(raw, &mut probabilities),
-                        SsmMode::Batch => unreachable!("handled by the batched encoder"),
-                        SsmMode::Fast => unreachable!("legacy fast SSM is decode-only"),
-                    };
-                    (mode.frame(), payload)
-                });
-                (baseline, ssm)
-            }
-        };
+        let baseline = self.baseline().encode(raw, &mut probabilities);
+        let ssm = options.map(|(mode, weights)| {
+            let payload = match mode {
+                SsmMode::Full => self.ssm(weights).encode(raw, &mut probabilities),
+                SsmMode::Batch => unreachable!("handled by the batched encoder"),
+                SsmMode::Fast => unreachable!("legacy fast SSM is decode-only"),
+            };
+            (mode.frame(), payload)
+        });
         self.probabilities = probabilities;
         let mut best = (STORED, Vec::new());
         let mut best_len = raw.len();

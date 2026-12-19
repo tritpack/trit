@@ -87,6 +87,27 @@ impl<P: BytePredictor> Pipeline<P> {
         encode_probabilities(raw, probabilities)
     }
 
+    fn encode_packed(&mut self, raw: &[u8], limit: usize) -> Option<Vec<u8>> {
+        let mut probabilities = Vec::with_capacity(raw.len());
+        for (byte_index, &byte) in raw.iter().enumerate() {
+            probabilities.push(PackedByte::new(|bits_seen| {
+                let ctx = BitCtx {
+                    byte_index,
+                    bits_seen,
+                    prefix: (u16::from(byte) >> (8 - bits_seen)) as u8,
+                };
+                let mut probability = 0;
+                self.step(&ctx, |p1, _, _| {
+                    probability = p1;
+                    Ok::<_, std::convert::Infallible>(byte & (0x80 >> bits_seen) != 0)
+                })
+                .unwrap();
+                probability
+            }));
+        }
+        encode_packed(raw, &probabilities, limit)
+    }
+
     pub(crate) fn decode(&mut self, payload: &[u8], raw: &mut [u8]) -> io::Result<()> {
         self.reset();
         let error = |_| super::invalid("invalid modeled rANS payload");
@@ -224,9 +245,18 @@ impl<P: BytePredictor> FastPipeline<P> {
         payload: &[u8],
         raw: &mut [u8],
     ) -> io::Result<()> {
-        self.reset(baseline);
         let error = |_| super::invalid("invalid modeled rANS payload");
-        let mut decoder = RansDecoder::new(payload).map_err(error)?;
+        let decoder = RansDecoder::new(payload).map_err(error)?;
+        self.decode_stream(baseline, decoder, raw).map_err(error)
+    }
+
+    fn decode_stream(
+        &mut self,
+        baseline: &mut Pipeline<Order1>,
+        mut decoder: RansDecoder<'_>,
+        raw: &mut [u8],
+    ) -> Result<(), trit_rans::Error> {
+        self.reset(baseline);
         for (byte_index, byte) in raw.iter_mut().enumerate() {
             let neural = self.start_byte(baseline);
             *byte = 0;
@@ -236,13 +266,11 @@ impl<P: BytePredictor> FastPipeline<P> {
                     bits_seen,
                     prefix: *byte,
                 };
-                let bit = self
-                    .step(baseline, &ctx, neural, |p1, _| decoder.decode_bit(p1))
-                    .map_err(error)?;
+                let bit = self.step(baseline, &ctx, neural, |p1, _| decoder.decode_bit(p1))?;
                 *byte = (*byte << 1) | u8::from(bit);
             }
         }
-        decoder.finish().map_err(error)
+        decoder.finish()
     }
 }
 
@@ -257,6 +285,61 @@ fn encode_probabilities(raw: &[u8], probabilities: &[u16]) -> Vec<u8> {
         .unwrap();
     }
     encoder.finish()
+}
+
+// eight 12-bit probabilities in four pairs.
+struct PackedByte([[u8; 3]; 4]);
+
+impl PackedByte {
+    fn new(mut probability: impl FnMut(u8) -> u16) -> Self {
+        Self(std::array::from_fn(|i| {
+            let a = probability(2 * i as u8);
+            let b = probability(2 * i as u8 + 1);
+            [a as u8, ((a >> 8) | (b << 4)) as u8, (b >> 4) as u8]
+        }))
+    }
+}
+
+fn encode_packed(raw: &[u8], probabilities: &[PackedByte], limit: usize) -> Option<Vec<u8>> {
+    if limit < 4 {
+        return None;
+    }
+    let mut encoder = RansEncoder::with_capacity(raw.len().min(limit));
+    for (&byte, PackedByte(pairs)) in raw.iter().zip(probabilities).rev() {
+        let mut bits = byte;
+        for &[lo, mid, hi] in pairs.iter().rev() {
+            let b = u16::from(mid >> 4) | (u16::from(hi) << 4);
+            let a = u16::from(lo) | (u16::from(mid & 15) << 8);
+            encoder.encode_bit(b, bits & 1 != 0);
+            encoder.encode_bit(a, bits & 2 != 0);
+            bits >>= 2;
+        }
+        if encoder.encoded_len() > limit {
+            return None;
+        }
+    }
+    Some(encoder.finish())
+}
+
+pub(crate) fn encode_best_baseline(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
+    if limit < 4 {
+        return None;
+    }
+    Pipeline::with_models(
+        Order1::new_sparse(),
+        best_order2(raw.len()),
+        HashMatchModel::new(),
+    )
+    .encode_packed(raw, limit)
+}
+
+fn best_order2(chunk_len: usize) -> Order2 {
+    // small chunks benefit from sparse blocks; large chunks amortize direct indexing.
+    if chunk_len <= 1 << 20 {
+        Order2::new_lazy()
+    } else {
+        Order2::new_zeroed()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -283,43 +366,69 @@ struct BatchStream {
     fast: FastPipeline<CachedDistribution>,
 }
 
+fn batch_baseline(order2: Order2) -> Pipeline<Order1> {
+    Pipeline::with_models(
+        Order1::new_sparse(),
+        order2,
+        HashMatchModel::with_config(DEFAULT_MIN_LEN, DEFAULT_TABLE_LOG2 - 2),
+    )
+}
+
+pub(crate) fn decode_batch_independently(
+    weights: &crate::SsmWeights,
+    payload: &[u8],
+    mut raw: &mut [u8],
+) -> io::Result<()> {
+    let decoders = batch_decoders(payload)?;
+    let mut baseline = batch_baseline(Order2::default());
+    let mut fast = FastPipeline::new(trit_ssm::TernarySsm::new(weights.clone()));
+    let raw_len = raw.len();
+    for (i, decoder) in decoders.into_iter().enumerate() {
+        let lane = raw.split_off_mut(..stream_len(raw_len, i)).unwrap();
+        fast.decode_stream(&mut baseline, decoder, lane)
+            .map_err(invalid_batch_rans)?;
+    }
+    Ok(())
+}
+
 impl<'a> BatchPipeline<'a> {
-    pub(crate) fn new(weights: &'a BatchedSsmWeights) -> Self {
+    pub(crate) const MIN_PAYLOAD_LEN: usize = 12 + 4 * 4;
+
+    pub(crate) fn new(weights: &'a BatchedSsmWeights, chunk_len: usize) -> Self {
         Self {
             neural: BatchedTernarySsm::new(weights),
             streams: std::array::from_fn(|_| BatchStream {
-                baseline: Pipeline::with_models(
-                    Order1::new(),
-                    Order2::default(),
-                    HashMatchModel::with_config(DEFAULT_MIN_LEN, DEFAULT_TABLE_LOG2 - 2),
-                ),
+                baseline: batch_baseline(best_order2(chunk_len)),
                 fast: FastPipeline::new(CachedDistribution([256; 256])),
             }),
         }
     }
 
-    pub(crate) fn encode(mut self, raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    pub(crate) fn encode(mut self, raw: &[u8]) -> (Option<Vec<u8>>, Vec<u8>) {
         let mut tail = raw;
         let inputs: [_; 4] =
             std::array::from_fn(|i| tail.split_off(..stream_len(raw.len(), i)).unwrap());
-        let mut probabilities = inputs.map(|input| Vec::with_capacity(input.len() * 8));
+        let mut probabilities = inputs.map(|input| Vec::with_capacity(input.len()));
         batch_bytes(
             &mut self.neural,
             &mut self.streams,
             inputs.map(<[u8]>::len),
             |i, byte_index, stream, neural| {
                 let byte = inputs[i][byte_index];
-                code_byte(stream, byte_index, neural, |bits_seen, p1, _| {
-                    probabilities[i].push(p1);
+                let mut probs = [0; 8];
+                let result = code_byte(stream, byte_index, neural, |bits_seen, p1, _| {
+                    probs[usize::from(bits_seen)] = p1;
                     Ok::<_, std::convert::Infallible>(byte & (0x80 >> bits_seen) != 0)
-                })
+                });
+                probabilities[i].push(PackedByte::new(|bit| probs[usize::from(bit)]));
+                result
             },
         )
         .unwrap();
         drop(self);
         let mut inputs = inputs.into_iter();
-        let encoded =
-            probabilities.map(|probs| encode_probabilities(inputs.next().unwrap(), &probs));
+        let encoded = probabilities
+            .map(|probs| encode_packed(inputs.next().unwrap(), &probs, usize::MAX).unwrap());
         let mut payload = Vec::with_capacity(12 + encoded.iter().map(Vec::len).sum::<usize>());
         for lane in &encoded[..3] {
             payload.extend_from_slice(&(lane.len() as u32).to_be_bytes());
@@ -327,46 +436,52 @@ impl<'a> BatchPipeline<'a> {
         for lane in encoded {
             payload.extend(lane);
         }
-        (
-            Pipeline::new(Order1::new()).encode(raw, &mut Vec::new()),
-            payload,
-        )
+        let limit = payload.len().min(raw.len().saturating_sub(1));
+        let baseline = encode_best_baseline(raw, limit);
+        (baseline, payload)
     }
 
     pub(crate) fn decode(mut self, payload: &[u8], mut raw: &mut [u8]) -> io::Result<()> {
-        let bad_frame = || super::invalid("invalid batched SSM stream lengths");
-        let error = |_| super::invalid("invalid batched SSM rANS payload");
-        let (lengths, mut tail) = payload.split_at_checked(12).ok_or_else(bad_frame)?;
-        let mut decoders = Vec::with_capacity(4);
-        let mut outputs = Vec::with_capacity(4);
+        let mut decoders = batch_decoders(payload)?;
         let raw_len = raw.len();
-        for i in 0..4 {
-            let len = if i < 3 {
-                u32::from_be_bytes(lengths[i * 4..i * 4 + 4].try_into().unwrap()) as usize
-            } else {
-                tail.len()
-            };
-            let lane = tail.split_off(..len).ok_or_else(bad_frame)?;
-            decoders.push(RansDecoder::new(lane).map_err(error)?);
-            outputs.push(raw.split_off_mut(..stream_len(raw_len, i)).unwrap());
-        }
+        let mut outputs = std::array::from_fn::<_, 4, _>(|i| {
+            raw.split_off_mut(..stream_len(raw_len, i)).unwrap()
+        });
         batch_bytes(
             &mut self.neural,
             &mut self.streams,
             std::array::from_fn(|i| outputs[i].len()),
             |i, byte_index, stream, neural| {
                 let byte = code_byte(stream, byte_index, neural, |_, p1, _| {
-                    decoders[i].decode_bit(p1).map_err(error)
+                    decoders[i].decode_bit(p1).map_err(invalid_batch_rans)
                 })?;
                 outputs[i][byte_index] = byte;
                 Ok::<_, io::Error>(byte)
             },
         )?;
         for decoder in decoders {
-            decoder.finish().map_err(error)?;
+            decoder.finish().map_err(invalid_batch_rans)?;
         }
         Ok(())
     }
+}
+
+fn invalid_batch_rans(_: trit_rans::Error) -> io::Error {
+    super::invalid("invalid batched SSM rANS payload")
+}
+
+fn batch_decoders(payload: &[u8]) -> io::Result<[RansDecoder<'_>; 4]> {
+    let bad_frame = || super::invalid("invalid batched SSM stream lengths");
+    let (lengths, mut tail) = payload.split_at_checked(12).ok_or_else(bad_frame)?;
+    let [a, b, c] = *lengths.as_chunks::<4>().0.first_chunk::<3>().unwrap();
+    let mut decoder = |length| {
+        let lane = tail.split_off(..length).ok_or_else(bad_frame)?;
+        RansDecoder::new(lane).map_err(invalid_batch_rans)
+    };
+    let a = decoder(u32::from_be_bytes(a) as usize)?;
+    let b = decoder(u32::from_be_bytes(b) as usize)?;
+    let c = decoder(u32::from_be_bytes(c) as usize)?;
+    Ok([a, b, c, RansDecoder::new(tail).map_err(invalid_batch_rans)?])
 }
 
 fn stream_len(raw_len: usize, lane: usize) -> usize {
@@ -500,21 +615,48 @@ mod tests {
 
     #[test]
     fn batched_encode_preserves_the_baseline() {
-        let weights =
-            BatchedSsmWeights::new(crate::SsmWeights::parse(crate::FAST_WEIGHTS).unwrap());
+        let model = crate::SsmWeights::parse(crate::FAST_WEIGHTS).unwrap();
+        let weights = BatchedSsmWeights::new(model.clone());
         let mut baseline = Pipeline::new(Order1::new());
         let mut p = Vec::new();
         let raw = b"abcde\x00abcde\x80z and then abcde\x00abcde\x80z".repeat(3);
         for len in [raw.len(), 0, 3, raw.len() - 1] {
             let input = &raw[..len];
             let expected = baseline.encode(input, &mut p);
-            let (base, encoded) = BatchPipeline::new(&weights).encode(input);
-            assert_eq!(base, expected);
+            let (base, encoded) = BatchPipeline::new(&weights, len).encode(input);
+            assert_eq!(
+                base.as_ref(),
+                (expected.len() < input.len() && expected.len() <= encoded.len())
+                    .then_some(&expected)
+            );
             let mut decoded = vec![0; len];
-            BatchPipeline::new(&weights)
+            BatchPipeline::new(&weights, len)
                 .decode(&encoded, &mut decoded)
                 .unwrap();
             assert_eq!(decoded, input);
+            decoded.fill(0);
+            decode_batch_independently(&model, &encoded, &mut decoded).unwrap();
+            assert_eq!(decoded, input);
         }
+    }
+
+    #[test]
+    fn packed_probabilities_preserve_rans_bytes_and_respect_the_limit() {
+        let raw: Vec<u8> = (0..=255).collect();
+        let probs: Vec<u16> = (0..raw.len() * 8)
+            .map(|i| 1 + ((i * 3713) % 4095) as u16)
+            .collect();
+        let packed: Vec<_> = probs
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|p| PackedByte::new(|i| p[usize::from(i)]))
+            .collect();
+        let expected = encode_probabilities(&raw, &probs);
+        assert_eq!(
+            encode_packed(&raw, &packed, expected.len()).as_ref(),
+            Some(&expected)
+        );
+        assert!(encode_packed(&raw, &packed, expected.len() - 1).is_none());
     }
 }
