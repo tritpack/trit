@@ -61,7 +61,7 @@ struct EncodeRange {
     reciprocal: u64,
     limit: u32,
     start: u16,
-    freq: u16,
+    complement: u16,
 }
 
 impl EncodeRange {
@@ -75,7 +75,7 @@ impl EncodeRange {
             reciprocal,
             limit: ((LOWER >> PROB_BITS) << 8) * freq,
             start: start as u16,
-            freq: freq as u16,
+            complement: (TOTAL - freq) as u16,
         }
     }
 
@@ -88,7 +88,7 @@ impl EncodeRange {
         // rounding the reciprocal down and the state up gives exact division,
         // including at frequency one.
         let quotient = ((u128::from(self.reciprocal) * u128::from(state + 1)) >> 64) as u32;
-        (quotient << PROB_BITS) + (state - quotient * u32::from(self.freq)) + u32::from(self.start)
+        state + quotient * u32::from(self.complement) + u32::from(self.start)
     }
 }
 
