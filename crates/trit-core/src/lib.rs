@@ -602,7 +602,6 @@ impl Lane {
         options: Option<(SsmMode, &SsmWeights)>,
         batch_weights: Option<&BatchedSsmWeights>,
     ) -> (u8, Vec<u8>) {
-        let batch = options.is_some_and(|(mode, _)| matches!(mode, SsmMode::Batch));
         let options = options.filter(|_| !probe::likely_incompressible(raw));
         let mut probabilities = std::mem::take(&mut self.probabilities);
         let (baseline, ssm) = match options {
@@ -611,7 +610,6 @@ impl Lane {
                     modeled::BatchPipeline::new(batch_weights.unwrap()).encode(raw);
                 (baseline, Some((BATCH_SSM_MODELED, batched)))
             }
-            None if batch => (modeled::encode_baseline_bounded(raw), None),
             options => {
                 let baseline = self.baseline().encode(raw, &mut probabilities);
                 let ssm = options.map(|(mode, weights)| {
