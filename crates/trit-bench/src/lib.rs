@@ -4,6 +4,8 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+pub mod rss_suite;
+
 pub struct Sample {
     pub name: String,
     pub data: Vec<u8>,

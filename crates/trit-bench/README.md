@@ -62,3 +62,32 @@ are machine-dependent. Failures exit nonzero. Markdown is always printed.
 The fetch script pins the Canterbury archive and each extracted file by SHA-256,
 revalidates cached files, and supports Linux `sha256sum` and macOS `shasum`.
 Pass a directory as its first argument to override the external cache location.
+
+## single-machine rss suite
+
+```sh
+scripts/fetch-corpus.sh
+cargo build --locked --release -p trit-cli -p trit-bench
+target/release/trit-bench --rss-suite --corpus-dir ~/.cache/trit-bench/canterbury \
+  --runs 5 --md rss.md --csv rss.csv
+```
+
+on linux, install gnu time, zstd and xz (for example, `apt install time zstd
+xz-utils` on debian or ubuntu). macos uses the system time utility. missing zstd
+or xz executables are noted and skipped. trit is located beside trit-bench or
+on the executable search path; use `--trit-bin path` to override it.
+
+this mode compares trit (v1.3 fast), trit --baseline, trit --best (v1.4),
+zstd -3, zstd -19, xz -6 and xz -9e. it groups files as text/code, mixed or
+binary by name and extension. a supplied corpus directory replaces the small,
+seeded generated set. for a single-thread comparison, leave `--threads` at its
+rss-suite default of 1; an explicit value applies only to trit (0 uses every core).
+
+every encode and decode runs in a fresh process, and every round trip is verified.
+the table sums per-file median wall times, including process startup and file i/o,
+but excluding fixture staging and verification. speeds use decimal mb of original
+data per second; ratio is compressed bytes divided by original bytes. each rss
+column shows the highest child peak observed across files and runs, in mib.
+compare the encode and decode rss columns with xz -9e to see trit's memory trade-off.
+record hardware, operating system, binary versions and corpus alongside published
+results; small files are sensitive to process overhead and system load.
