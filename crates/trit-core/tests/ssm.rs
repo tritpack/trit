@@ -3,8 +3,8 @@ use std::io::{self, ErrorKind};
 use crc32c::crc32c;
 use sha2::{Digest, Sha256};
 use trit_core::{
-    DEFAULT_CHUNK_LOG2, SsmWeights, compress_with_threads, compress_with_weights, decompress,
-    decompress_with_weights,
+    DEFAULT_CHUNK_LOG2, SsmWeights, compress_best, compress_with_threads, compress_with_weights,
+    decompress, decompress_with_bundled_weights, decompress_with_weights,
 };
 
 #[path = "../../../tests/fixtures/mod.rs"]
@@ -51,6 +51,85 @@ fn modes(mut frames: &[u8]) -> Vec<u8> {
         frames = &frames[13 + len..];
     }
     modes
+}
+
+#[test]
+fn fast_best_round_trips_empty_random_repetitive_and_text() {
+    let [(_, empty), _, (_, random), _, (_, repeat), (_, text)] = fixtures::samples();
+    for (name, raw) in [
+        ("empty", empty),
+        ("random", random[..4096].to_vec()),
+        ("repetitive", repeat[..4096].to_vec()),
+        ("text", text),
+    ] {
+        let mut archive = Vec::new();
+        compress_best(raw.as_slice(), &mut archive, 10, 1).unwrap();
+        let mut parallel = Vec::new();
+        compress_best(raw.as_slice(), &mut parallel, 10, 3).unwrap();
+        assert_eq!(archive, parallel, "{name}");
+        let mut restored = Vec::new();
+        decompress_with_bundled_weights(archive.as_slice(), &mut restored, 3, None).unwrap();
+        assert_eq!(restored, raw, "{name}");
+        if raw.is_empty() {
+            assert_header(&archive, 1, None);
+        }
+    }
+}
+
+#[test]
+fn fast_mode_requires_its_header_and_matching_weights() {
+    let raw = fixtures::fast_ssm_records();
+    let raw = raw.as_bytes();
+    let mut archive = Vec::new();
+    compress_best(raw, &mut archive, 14, 1).unwrap();
+    assert_eq!(&archive[..10], b"TRIT\x01\x04\x00\x04\x0e\x01");
+    assert_eq!(modes(&archive[HEADER_LEN..]), [4, 4, 1]);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&archive)),
+        "c5509d26ff6dbae044da47c0c738c74e0e25c61395a5dd7c5c77e74348aa2aa5"
+    );
+    let mut parallel = Vec::new();
+    compress_best(raw, &mut parallel, 14, 4).unwrap();
+    assert_eq!(parallel, archive);
+    let mut restored = Vec::new();
+    decompress_with_bundled_weights(archive.as_slice(), &mut restored, 4, None).unwrap();
+    assert_eq!(restored, raw);
+
+    let wrong = SsmWeights::parse(TINY).unwrap();
+    let hash: String = archive[10..42]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        hash,
+        "fdb8863aa7bd585f3e4b996d5195294d0be1de2f168851f41e6ef7b0e0a466e0"
+    );
+    for weights in [None, Some(&wrong)] {
+        let err = decompress_with_weights(archive.as_slice(), io::sink(), 1, weights).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(
+            err.to_string()
+                .contains("missing or mismatched SSM weights"),
+            "{err}"
+        );
+        assert!(err.to_string().contains(&hash), "{err}");
+    }
+
+    for (offset, value, reason) in [
+        (7, 1, "flags"),
+        (9, 0, "model ID"),
+        (50, 2, "chunk mode"),
+        (50, 3, "chunk mode"),
+    ] {
+        let mut corrupt = archive.clone();
+        corrupt[offset] = value;
+        let crc = crc32c(&corrupt[..42]);
+        corrupt[42..46].copy_from_slice(&crc.to_be_bytes());
+        let err =
+            decompress_with_bundled_weights(corrupt.as_slice(), io::sink(), 1, None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains(reason), "{err}");
+    }
 }
 
 #[test]

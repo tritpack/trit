@@ -17,6 +17,7 @@ pub use trit_ssm::tssm::Tssm as SsmWeights;
 
 /// Embedded v1.0 archival model, in .tssm format.
 pub const BEST_WEIGHTS: &[u8] = include_bytes!("../data/continued-best.tssm");
+const FAST_WEIGHTS: &[u8] = include_bytes!("../data/fast-best.tssm");
 
 pub const DEFAULT_CHUNK_LOG2: u8 = 22;
 pub const DEFAULT_FAST_CHUNK_LOG2: u8 = 20;
@@ -25,7 +26,9 @@ pub const MAX_CHUNK_LOG2: u8 = 22;
 const MAGIC: &[u8; 4] = b"TRIT";
 const VERSION: [u8; 2] = [1, 1];
 const SSM_MINOR: u8 = 2;
+const FAST_SSM_MINOR: u8 = 4;
 const SSM_FLAG: u16 = 1;
+const FAST_SSM_FLAG: u16 = 4;
 const SSM_MODEL_ID: u8 = 1;
 const FAST_MINOR: u8 = 3;
 const FAST_FLAG: u16 = 2;
@@ -35,7 +38,30 @@ const STORED: u8 = 0;
 const MODELED: u8 = 1;
 const SSM_MODELED: u8 = 2;
 const FAST_LZ_RANS: u8 = 3;
+const FAST_SSM_MODELED: u8 = 4;
 const END: u8 = 0xff;
+
+#[derive(Clone, Copy)]
+enum SsmMode {
+    Full,
+    Fast,
+}
+
+impl SsmMode {
+    fn header(self) -> (u8, u16) {
+        match self {
+            Self::Full => (SSM_MINOR, SSM_FLAG),
+            Self::Fast => (FAST_SSM_MINOR, FAST_SSM_FLAG),
+        }
+    }
+
+    fn frame(self) -> u8 {
+        match self {
+            Self::Full => SSM_MODELED,
+            Self::Fast => FAST_SSM_MODELED,
+        }
+    }
+}
 
 /// Writes a deterministic archive in independent chunks of up to 4 MiB.
 pub fn compress(input: impl Read, output: impl Write) -> io::Result<()> {
@@ -75,7 +101,39 @@ pub fn compress_with_weights(
     threads: usize,
     weights: &SsmWeights,
 ) -> io::Result<()> {
-    compress_inner(input, output, chunk_log2, threads, Some(weights))
+    compress_inner(
+        input,
+        output,
+        chunk_log2,
+        threads,
+        Some((SsmMode::Full, weights)),
+    )
+}
+
+/// Tries the embedded fast SSM model alongside the stored and baseline modes.
+pub fn compress_best(
+    input: impl Read,
+    output: impl Write,
+    chunk_log2: u8,
+    threads: usize,
+) -> io::Result<()> {
+    let weights = fast_weights()?;
+    compress_inner(
+        input,
+        output,
+        chunk_log2,
+        threads,
+        Some((SsmMode::Fast, weights)),
+    )
+}
+
+fn fast_weights() -> io::Result<&'static SsmWeights> {
+    static WEIGHTS: std::sync::OnceLock<Result<SsmWeights, trit_ssm::tssm::TssmError>> =
+        std::sync::OnceLock::new();
+    WEIGHTS
+        .get_or_init(|| SsmWeights::parse(FAST_WEIGHTS))
+        .as_ref()
+        .map_err(|error| io::Error::other(error.to_string()))
 }
 
 /// Writes a fast v1.3 archive in independent chunks of up to 1 MiB, using
@@ -165,13 +223,13 @@ fn compress_inner(
     mut output: impl Write,
     chunk_log2: u8,
     threads: usize,
-    weights: Option<&SsmWeights>,
+    ssm: Option<(SsmMode, &SsmWeights)>,
 ) -> io::Result<()> {
     let max_chunk = chunk_size(chunk_log2)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid chunk_log2"))?;
     let mut workers = Workers::new(threads)?;
 
-    let mut header_written = weights.is_none();
+    let mut header_written = ssm.is_none();
     if header_written {
         write_header(&mut output, chunk_log2, None)?;
     }
@@ -200,11 +258,13 @@ fn compress_inner(
         }
 
         workers.run(&mut jobs[..batch], |lane, job| {
-            (job.mode, job.encoded) = lane.encode(&job.raw, weights);
+            (job.mode, job.encoded) = lane.encode(&job.raw, ssm);
         });
 
-        if !header_written && jobs[..batch].iter().any(|job| job.mode == SSM_MODELED) {
-            write_header(&mut output, chunk_log2, weights)?;
+        if !header_written
+            && ssm.is_some_and(|(mode, _)| jobs[..batch].iter().any(|job| job.mode == mode.frame()))
+        {
+            write_header(&mut output, chunk_log2, ssm)?;
             flush_pending(&mut output, pending.take())?;
             header_written = true;
         }
@@ -267,15 +327,16 @@ fn flush_pending(output: &mut impl Write, pending: Option<File>) -> io::Result<(
 fn write_header(
     output: &mut impl Write,
     chunk_log2: u8,
-    weights: Option<&SsmWeights>,
+    ssm: Option<(SsmMode, &SsmWeights)>,
 ) -> io::Result<()> {
     let mut header = [0; HEADER_LEN];
     header[..4].copy_from_slice(MAGIC);
     header[4..6].copy_from_slice(&VERSION);
     header[8] = chunk_log2;
-    if let Some(weights) = weights {
-        header[5] = SSM_MINOR;
-        header[6..8].copy_from_slice(&SSM_FLAG.to_be_bytes());
+    if let Some((mode, weights)) = ssm {
+        let (minor, flags) = mode.header();
+        header[5] = minor;
+        header[6..8].copy_from_slice(&flags.to_be_bytes());
         header[9] = SSM_MODEL_ID;
         header[10..].copy_from_slice(&weights.weights_hash());
     } else {
@@ -309,14 +370,47 @@ pub fn decompress_with_threads(
 /// Like [decompress_with_threads], optionally providing external SSM weights.
 /// The weights must match the header hash to decode an SSM chunk.
 pub fn decompress_with_weights(
+    input: impl Read,
+    output: impl Write,
+    threads: usize,
+    weights: Option<&SsmWeights>,
+) -> io::Result<()> {
+    decompress_inner(input, output, threads, weights, false)
+}
+
+/// Like [decompress_with_weights], using the bundled model for the archive's
+/// SSM mode if no explicit weights were supplied.
+pub fn decompress_with_bundled_weights(
+    input: impl Read,
+    output: impl Write,
+    threads: usize,
+    weights: Option<&SsmWeights>,
+) -> io::Result<()> {
+    decompress_inner(input, output, threads, weights, true)
+}
+
+fn decompress_inner(
     mut input: impl Read,
     mut output: impl Write,
     threads: usize,
     weights: Option<&SsmWeights>,
+    bundled: bool,
 ) -> io::Result<()> {
     let header = read_header(&mut input)?;
-    let matching_weights =
-        weights.filter(|weights| Some(weights.weights_hash()) == header.weights_hash);
+    let legacy;
+    let weights = match (weights, header.ssm, bundled) {
+        (None, Some((SsmMode::Fast, _)), true) => Some(fast_weights()?),
+        (None, Some((SsmMode::Full, _)), true) => {
+            legacy = SsmWeights::parse(BEST_WEIGHTS).map_err(io::Error::other)?;
+            Some(&legacy)
+        }
+        (weights, _, _) => weights,
+    };
+    let matching_weights = weights.filter(|weights| {
+        header
+            .ssm
+            .is_some_and(|(_, hash)| hash == weights.weights_hash())
+    });
     let mut workers = Workers::new(threads)?;
     let mut jobs: Vec<DecodeJob> = Vec::new();
     let mut sha = Sha256::new();
@@ -350,6 +444,9 @@ pub fn decompress_with_weights(
                     .ssm(matching_weights.unwrap())
                     .decode(&job.payload, &mut job.chunk),
                 FAST_LZ_RANS => fast::decode(&job.payload, &mut job.chunk),
+                FAST_SSM_MODELED => lane
+                    .fast_ssm(matching_weights.unwrap())
+                    .decode(&job.payload, &mut job.chunk),
                 _ => Ok(()),
             };
         });
@@ -420,12 +517,17 @@ fn read_frame(
     match fields[0] {
         STORED | MODELED => {}
         FAST_LZ_RANS if header.is_fast => {}
-        SSM_MODELED => {
-            let hash = header.weights_hash.ok_or_else(|| {
-                invalid(
-                    "unsupported chunk mode: SSM requires a version 1.2 header with the SSM flag",
-                )
-            })?;
+        SSM_MODELED | FAST_SSM_MODELED => {
+            let Some((_, hash)) = header.ssm.filter(|(mode, _)| mode.frame() == fields[0]) else {
+                return Err(invalid(match fields[0] {
+                    SSM_MODELED => {
+                        "unsupported chunk mode: SSM requires a version 1.2 header with the SSM flag"
+                    }
+                    _ => {
+                        "unsupported chunk mode: fast SSM requires a version 1.4 header with the fast SSM flag"
+                    }
+                }));
+            };
             if !has_weights {
                 return Err(ssm_header_error("missing or mismatched SSM weights", &hash));
             }
@@ -465,6 +567,8 @@ struct Lane {
     baseline: Option<modeled::Pipeline<Order1>>,
     ssm: Option<modeled::Pipeline<TernarySsm>>,
     fast: Option<fast::FastEncoder>,
+    fast_ssm: Option<modeled::FastPipeline<TernarySsm>>,
+    fast_baseline_probabilities: Vec<u16>,
     probabilities: Vec<u16>,
 }
 
@@ -473,22 +577,41 @@ impl Lane {
         self.fast.get_or_insert_with(fast::FastEncoder::default)
     }
 
-    fn encode(&mut self, raw: &[u8], weights: Option<&SsmWeights>) -> (u8, Vec<u8>) {
+    fn encode(&mut self, raw: &[u8], options: Option<(SsmMode, &SsmWeights)>) -> (u8, Vec<u8>) {
         let mut probabilities = std::mem::take(&mut self.probabilities);
-        let baseline = self.baseline().encode(raw, &mut probabilities);
+        let (baseline, ssm) = match options {
+            Some((SsmMode::Fast, weights)) => {
+                let pipeline = self.fast_ssm.get_or_insert_with(|| {
+                    modeled::FastPipeline::new(TernarySsm::new(weights.clone()))
+                });
+                let (baseline, fast) = pipeline.encode_with_baseline(
+                    raw,
+                    &mut probabilities,
+                    &mut self.fast_baseline_probabilities,
+                );
+                (baseline, Some((FAST_SSM_MODELED, fast)))
+            }
+            options => {
+                let baseline = self.baseline().encode(raw, &mut probabilities);
+                let ssm = options.map(|(mode, weights)| {
+                    (
+                        mode.frame(),
+                        self.ssm(weights).encode(raw, &mut probabilities),
+                    )
+                });
+                (baseline, ssm)
+            }
+        };
+        self.probabilities = probabilities;
         let mut best = (STORED, Vec::new());
         let mut best_len = raw.len();
         if baseline.len() < best_len {
             best_len = baseline.len();
             best = (MODELED, baseline);
         }
-        if let Some(weights) = weights {
-            let ssm = self.ssm(weights).encode(raw, &mut probabilities);
-            if ssm.len() < best_len {
-                best = (SSM_MODELED, ssm);
-            }
+        if let Some((mode, ssm)) = ssm.filter(|(_, ssm)| ssm.len() < best_len) {
+            best = (mode, ssm);
         }
-        self.probabilities = probabilities;
         best
     }
 
@@ -500,6 +623,11 @@ impl Lane {
     fn ssm(&mut self, weights: &SsmWeights) -> &mut modeled::Pipeline<TernarySsm> {
         self.ssm
             .get_or_insert_with(|| modeled::Pipeline::new(TernarySsm::new(weights.clone())))
+    }
+
+    fn fast_ssm(&mut self, weights: &SsmWeights) -> &mut modeled::FastPipeline<TernarySsm> {
+        self.fast_ssm
+            .get_or_insert_with(|| modeled::FastPipeline::new(TernarySsm::new(weights.clone())))
     }
 }
 
@@ -563,8 +691,8 @@ fn fill_chunk(input: &mut impl Read, chunk: &mut [u8]) -> io::Result<usize> {
 
 struct Header {
     max_chunk: usize,
-    weights_hash: Option<[u8; 32]>,
     is_fast: bool,
+    ssm: Option<(SsmMode, [u8; 32])>,
 }
 
 fn read_header(input: &mut impl Read) -> io::Result<Header> {
@@ -576,33 +704,36 @@ fn read_header(input: &mut impl Read) -> io::Result<Header> {
     if &header[..4] != MAGIC {
         return Err(invalid("invalid .trit magic"));
     }
-    if header[4] != 1 || header[5] > FAST_MINOR {
+    if header[4] != 1 || header[5] > FAST_SSM_MINOR {
         return Err(invalid("unsupported .trit version"));
     }
     let flags = u16::from_be_bytes(header[6..8].try_into().unwrap());
     let is_fast = header[5] == FAST_MINOR;
-    let weights_hash = if is_fast {
-        if flags != FAST_FLAG {
-            return Err(invalid("unsupported header flags for .trit version 1.3"));
-        }
-        if header[9..] != [0; 33] {
-            return Err(invalid("unsupported model ID or weights hash"));
-        }
-        None
-    } else if header[5] == SSM_MINOR {
+    let mode = match header[5] {
+        SSM_MINOR => Some(SsmMode::Full),
+        FAST_SSM_MINOR => Some(SsmMode::Fast),
+        _ => None,
+    };
+    let ssm = if let Some(mode) = mode {
         let hash = header[10..].try_into().unwrap();
-        if flags != SSM_FLAG {
+        if flags != mode.header().1 {
             return Err(ssm_header_error(
-                "unsupported header flags for .trit version 1.2",
+                match mode {
+                    SsmMode::Full => "unsupported header flags for .trit version 1.2",
+                    SsmMode::Fast => "unsupported header flags for .trit version 1.4",
+                },
                 &hash,
             ));
         }
         if header[9] != SSM_MODEL_ID {
             return Err(ssm_header_error("unsupported SSM model ID", &hash));
         }
-        Some(hash)
+        Some((mode, hash))
     } else {
-        if flags != 0 {
+        if is_fast && flags != FAST_FLAG {
+            return Err(invalid("unsupported header flags for .trit version 1.3"));
+        }
+        if !is_fast && flags != 0 {
             return Err(invalid("unsupported header flags"));
         }
         if header[9..] != [0; 33] {
@@ -613,8 +744,8 @@ fn read_header(input: &mut impl Read) -> io::Result<Header> {
     let max_chunk = chunk_size(header[8]).ok_or_else(|| invalid("invalid chunk_log2"))?;
     Ok(Header {
         max_chunk,
-        weights_hash,
         is_fast,
+        ssm,
     })
 }
 
