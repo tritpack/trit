@@ -163,6 +163,14 @@ fn batched_mode_round_trips_and_enforces_framing() {
     decompress_with_bundled_weights(single.as_slice(), &mut restored, 4, None).unwrap();
     assert_eq!(restored, multi);
 
+    let across_batches = raw.repeat(5);
+    let mut parallel = Vec::new();
+    compress_best(across_batches.as_slice(), &mut parallel, 15, 8).unwrap();
+    assert_eq!(modes(&parallel[HEADER_LEN..]), [5; 5]);
+    let mut restored = Vec::new();
+    decompress_with_bundled_weights(parallel.as_slice(), &mut restored, 8, None).unwrap();
+    assert_eq!(restored, across_batches);
+
     for (offset, value, reason) in [
         (7, 4, "flags"),
         (50, 4, "chunk mode"),

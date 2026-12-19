@@ -3,12 +3,10 @@ use std::io;
 use trit_lz::{HashMatchModel, MatchModel};
 use trit_rans::{BitDecoder, BitEncoder, RansDecoder, RansEncoder};
 use trit_ssm::{
-    BASELINE_MODEL_ID, BatchedTernarySsm, BitCtx, BitModel, BytePredictor, ByteToBit, Counter,
-    DEFAULT_LEARNING_RATE, Dist256, MIXER_CONTEXTS, Mixer, ModelId, Order0, Order1, Order2,
-    fixed::PROB_ONE, mixer_context,
+    BASELINE_MODEL_ID, BatchedSsmWeights, BatchedTernarySsm, BitCtx, BitModel, BytePredictor,
+    ByteToBit, Counter, DEFAULT_LEARNING_RATE, Dist256, MIXER_CONTEXTS, Mixer, ModelId, Order0,
+    Order1, Order2, fixed::PROB_ONE, mixer_context,
 };
-
-use super::SsmWeights;
 
 pub(crate) struct Pipeline<P> {
     order0: Order0,
@@ -271,41 +269,25 @@ impl BytePredictor for CachedDistribution {
     }
 }
 
-pub(crate) struct BatchPipeline {
-    neural: BatchedTernarySsm,
+pub(crate) struct BatchPipeline<'a> {
+    neural: BatchedTernarySsm<'a>,
     streams: [FastPipeline<CachedDistribution>; 4],
-    probabilities: [Vec<u16>; 4],
 }
 
-impl BatchPipeline {
-    pub(crate) fn new(weights: &SsmWeights) -> Self {
+impl<'a> BatchPipeline<'a> {
+    pub(crate) fn new(weights: &'a BatchedSsmWeights) -> Self {
         Self {
-            neural: BatchedTernarySsm::new(weights.clone()),
+            neural: BatchedTernarySsm::new(weights),
             streams: std::array::from_fn(|_| FastPipeline::new(CachedDistribution([256; 256]))),
-            probabilities: std::array::from_fn(|_| Vec::new()),
         }
     }
 
-    fn reset(&mut self) {
-        self.neural.reset();
-        self.streams.iter_mut().for_each(FastPipeline::reset);
-    }
-
-    pub(crate) fn encode(
-        &mut self,
-        raw: &[u8],
-        baseline_probabilities: &mut Vec<u16>,
-    ) -> (Vec<u8>, Vec<u8>) {
-        self.reset();
+    pub(crate) fn encode(mut self, raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let mut tail = raw;
         let inputs: [_; 4] =
             std::array::from_fn(|i| tail.split_off(..stream_len(raw.len(), i)).unwrap());
-        baseline_probabilities.clear();
-        baseline_probabilities.reserve(raw.len() * 8);
-        for (input, probs) in inputs.iter().zip(&mut self.probabilities) {
-            probs.clear();
-            probs.reserve(input.len() * 8);
-        }
+        let mut baseline_probabilities = Vec::with_capacity(inputs[0].len() * 8);
+        let mut probabilities = inputs.map(|input| Vec::with_capacity(input.len() * 8));
         batch_bytes(
             &mut self.neural,
             &mut self.streams,
@@ -313,7 +295,7 @@ impl BatchPipeline {
             |i, byte_index, stream, neural| {
                 let byte = inputs[i][byte_index];
                 code_byte(stream, byte_index, neural, |bits_seen, p1, base| {
-                    self.probabilities[i].push(p1);
+                    probabilities[i].push(p1);
                     if i == 0 {
                         baseline_probabilities.push(base);
                     }
@@ -322,8 +304,12 @@ impl BatchPipeline {
             },
         )
         .unwrap();
-        let encoded: [_; 4] =
-            std::array::from_fn(|i| encode_probabilities(inputs[i], &self.probabilities[i]));
+        let mut streams = self.streams.into_iter();
+        let mut baseline = streams.next().unwrap().baseline;
+        drop(streams);
+        let mut inputs = inputs.into_iter();
+        let encoded =
+            probabilities.map(|probs| encode_probabilities(inputs.next().unwrap(), &probs));
         let mut payload = Vec::with_capacity(12 + encoded.iter().map(Vec::len).sum::<usize>());
         for lane in &encoded[..3] {
             payload.extend_from_slice(&(lane.len() as u32).to_be_bytes());
@@ -331,13 +317,11 @@ impl BatchPipeline {
         for lane in encoded {
             payload.extend(lane);
         }
-        let baseline = self.streams[0]
-            .baseline
-            .finish_encode(raw, baseline_probabilities);
+        let baseline = baseline.finish_encode(raw, &mut baseline_probabilities);
         (baseline, payload)
     }
 
-    pub(crate) fn decode(&mut self, payload: &[u8], mut raw: &mut [u8]) -> io::Result<()> {
+    pub(crate) fn decode(mut self, payload: &[u8], mut raw: &mut [u8]) -> io::Result<()> {
         let bad_frame = || super::invalid("invalid batched SSM stream lengths");
         let error = |_| super::invalid("invalid batched SSM rANS payload");
         let (lengths, mut tail) = payload.split_at_checked(12).ok_or_else(bad_frame)?;
@@ -354,7 +338,6 @@ impl BatchPipeline {
             decoders.push(RansDecoder::new(lane).map_err(error)?);
             outputs.push(raw.split_off_mut(..stream_len(raw_len, i)).unwrap());
         }
-        self.reset();
         batch_bytes(
             &mut self.neural,
             &mut self.streams,
@@ -496,18 +479,20 @@ mod tests {
 
     #[test]
     fn batched_encode_reuses_the_first_stream_without_changing_the_baseline() {
-        let weights = SsmWeights::parse(super::super::FAST_WEIGHTS).unwrap();
-        let mut batch = BatchPipeline::new(&weights);
+        let weights =
+            BatchedSsmWeights::new(crate::SsmWeights::parse(crate::FAST_WEIGHTS).unwrap());
         let mut baseline = Pipeline::new(Order1::new());
         let mut p = Vec::new();
         let raw = b"abcde\x00abcde\x80z and then abcde\x00abcde\x80z".repeat(3);
         for len in [raw.len(), 0, 3, raw.len() - 1] {
             let input = &raw[..len];
             let expected = baseline.encode(input, &mut p);
-            let (base, encoded) = batch.encode(input, &mut p);
+            let (base, encoded) = BatchPipeline::new(&weights).encode(input);
             assert_eq!(base, expected);
             let mut decoded = vec![0; len];
-            batch.decode(&encoded, &mut decoded).unwrap();
+            BatchPipeline::new(&weights)
+                .decode(&encoded, &mut decoded)
+                .unwrap();
             assert_eq!(decoded, input);
         }
     }

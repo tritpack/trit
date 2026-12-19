@@ -92,23 +92,34 @@ struct LayerState {
 }
 
 /// Four independent SSM states sharing a checkpoint and an integer SIMD backend.
-pub struct BatchedTernarySsm {
-    model: Tssm,
-    first: Vec<Projection>,
+pub struct BatchedTernarySsm<'a> {
+    weights: &'a BatchedSsmWeights,
     states: Vec<LayerState>,
     dist: Four<Dist256>,
     cursor: Four<usize>,
     kernel: Kernel,
 }
 
-impl BatchedTernarySsm {
+/// Read-only checkpoint and precomputed projections shared by batched predictors.
+pub struct BatchedSsmWeights {
+    model: Tssm,
+    first: Vec<Projection>,
+}
+
+impl BatchedSsmWeights {
     pub fn new(model: Tssm) -> Self {
-        Self::with_kernel(model, Kernel::detect())
+        let first = first_projections(&model);
+        Self { model, first }
+    }
+}
+
+impl<'a> BatchedTernarySsm<'a> {
+    pub fn new(weights: &'a BatchedSsmWeights) -> Self {
+        Self::with_kernel(weights, Kernel::detect())
     }
 
-    fn with_kernel(model: Tssm, kernel: Kernel) -> Self {
-        let first = first_projections(&model);
-        let config = model.weights().config;
+    fn with_kernel(weights: &'a BatchedSsmWeights, kernel: Kernel) -> Self {
+        let config = weights.model.weights().config;
         let states = (0..config.layers)
             .map(|_| LayerState {
                 s: vec![[0; 4]; config.d_inner() * 16],
@@ -116,8 +127,7 @@ impl BatchedTernarySsm {
             })
             .collect();
         let mut this = Self {
-            model,
-            first,
+            weights,
             states,
             dist: [[256; 256]; 4],
             cursor: [0; 4],
@@ -148,7 +158,7 @@ impl BatchedTernarySsm {
         if bytes.iter().all(Option::is_none) {
             return;
         }
-        let w = self.model.weights();
+        let w = self.weights.model.weights();
         let config = w.config;
         let d = usize::from(config.d_model);
         let e = config.d_inner();
@@ -170,7 +180,7 @@ impl BatchedTernarySsm {
         let mut dtr = [[0; 4]; 4];
         for (layer, (l, state)) in w.layers.iter().zip(&mut self.states).enumerate() {
             if layer == 0 {
-                let p = index.map(|i| &self.first[i]);
+                let p = index.map(|i| &self.weights.first[i]);
                 for i in 0..e {
                     z[i] = p.map(|p| p.z[i]);
                     xs[i] = p.map(|p| p.xs[i]);
@@ -290,8 +300,9 @@ mod tests {
     fn batch_matches_independent_streams_with_inactive_lanes() {
         let model = Tssm::parse(include_bytes!("../tests/data/tiny.tssm")).unwrap();
         let mut independent = std::array::from_fn::<_, 4, _>(|_| TernarySsm::new(model.clone()));
-        let mut scalar = BatchedTernarySsm::with_kernel(model.clone(), Kernel::Scalar);
-        let mut native = BatchedTernarySsm::new(model);
+        let weights = BatchedSsmWeights::new(model);
+        let mut scalar = BatchedTernarySsm::with_kernel(&weights, Kernel::Scalar);
+        let mut native = BatchedTernarySsm::new(&weights);
         let mut rng = 42u32;
         for i in 0..288 {
             if i == 192 {

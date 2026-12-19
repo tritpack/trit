@@ -11,7 +11,7 @@ use std::{
 use crc32c::crc32c;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use trit_ssm::{BASELINE_MODEL_ID, Order1, TernarySsm};
+use trit_ssm::{BASELINE_MODEL_ID, BatchedSsmWeights, Order1, TernarySsm};
 
 pub use trit_ssm::tssm::Tssm as SsmWeights;
 
@@ -28,6 +28,8 @@ const VERSION: [u8; 2] = [1, 1];
 const SSM_MINOR: u8 = 2;
 const FAST_SSM_MINOR: u8 = 4;
 const BATCH_SSM_MINOR: u8 = 5;
+// Each mode-5 chunk needs four independent adaptive model tables.
+const BATCH_SSM_MAX_IN_FLIGHT: usize = 4;
 const SSM_FLAG: u16 = 1;
 const FAST_SSM_FLAG: u16 = 4;
 const BATCH_SSM_FLAG: u16 = 8;
@@ -236,6 +238,14 @@ fn compress_inner(
     let mut workers = Workers::new(threads)?;
 
     let mut header_written = ssm.is_none();
+    let batch_weights = ssm
+        .filter(|(mode, _)| matches!(mode, SsmMode::Batch))
+        .map(|(_, weights)| BatchedSsmWeights::new(weights.clone()));
+    let width = if batch_weights.is_some() {
+        workers.width().min(BATCH_SSM_MAX_IN_FLIGHT)
+    } else {
+        workers.width()
+    };
     if header_written {
         write_header(&mut output, chunk_log2, None)?;
     }
@@ -246,7 +256,7 @@ fn compress_inner(
     let mut total_len = 0;
     loop {
         let mut batch = 0;
-        while batch < workers.width() {
+        while batch < width {
             if jobs.len() == batch {
                 jobs.push(EncodeJob::default());
             }
@@ -264,7 +274,7 @@ fn compress_inner(
         }
 
         workers.run(&mut jobs[..batch], |lane, job| {
-            (job.mode, job.encoded) = lane.encode(&job.raw, ssm);
+            (job.mode, job.encoded) = lane.encode(&job.raw, ssm, batch_weights.as_ref());
         });
 
         if !header_written
@@ -306,7 +316,7 @@ fn compress_inner(
             writer.write_all(&frame)?;
             writer.write_all(encoded)?;
         }
-        if batch < workers.width() {
+        if batch < width {
             break;
         }
     }
@@ -418,6 +428,14 @@ fn decompress_inner(
             .is_some_and(|(_, hash)| hash == weights.weights_hash())
     });
     let mut workers = Workers::new(threads)?;
+    let batch_weights = matching_weights
+        .filter(|_| matches!(header.ssm, Some((SsmMode::Batch, _))))
+        .map(|weights| BatchedSsmWeights::new(weights.clone()));
+    let width = if batch_weights.is_some() {
+        workers.width().min(BATCH_SSM_MAX_IN_FLIGHT)
+    } else {
+        workers.width()
+    };
     let mut jobs: Vec<DecodeJob> = Vec::new();
     let mut sha = Sha256::new();
     let mut total_len = 0;
@@ -425,7 +443,7 @@ fn decompress_inner(
     loop {
         let mut batch = 0;
         let mut stop = Ok(false);
-        while batch < workers.width() {
+        while batch < width {
             if jobs.len() == batch {
                 jobs.push(DecodeJob::default());
             }
@@ -453,8 +471,7 @@ fn decompress_inner(
                 FAST_SSM_MODELED => lane
                     .fast_ssm(matching_weights.unwrap())
                     .decode(&job.payload, &mut job.chunk),
-                BATCH_SSM_MODELED => lane
-                    .batch_ssm(matching_weights.unwrap())
+                BATCH_SSM_MODELED => modeled::BatchPipeline::new(batch_weights.as_ref().unwrap())
                     .decode(&job.payload, &mut job.chunk),
                 _ => Ok(()),
             };
@@ -580,7 +597,6 @@ struct Lane {
     ssm: Option<modeled::Pipeline<TernarySsm>>,
     fast: Option<fast::FastEncoder>,
     fast_ssm: Option<modeled::FastPipeline<TernarySsm>>,
-    batch_ssm: Option<modeled::BatchPipeline>,
     probabilities: Vec<u16>,
 }
 
@@ -589,11 +605,17 @@ impl Lane {
         self.fast.get_or_insert_with(fast::FastEncoder::default)
     }
 
-    fn encode(&mut self, raw: &[u8], options: Option<(SsmMode, &SsmWeights)>) -> (u8, Vec<u8>) {
+    fn encode(
+        &mut self,
+        raw: &[u8],
+        options: Option<(SsmMode, &SsmWeights)>,
+        batch_weights: Option<&BatchedSsmWeights>,
+    ) -> (u8, Vec<u8>) {
         let mut probabilities = std::mem::take(&mut self.probabilities);
         let (baseline, ssm) = match options {
-            Some((SsmMode::Batch, weights)) => {
-                let (baseline, batched) = self.batch_ssm(weights).encode(raw, &mut probabilities);
+            Some((SsmMode::Batch, _)) => {
+                let (baseline, batched) =
+                    modeled::BatchPipeline::new(batch_weights.unwrap()).encode(raw);
                 (baseline, Some((BATCH_SSM_MODELED, batched)))
             }
             options => {
@@ -635,11 +657,6 @@ impl Lane {
     fn fast_ssm(&mut self, weights: &SsmWeights) -> &mut modeled::FastPipeline<TernarySsm> {
         self.fast_ssm
             .get_or_insert_with(|| modeled::FastPipeline::new(TernarySsm::new(weights.clone())))
-    }
-
-    fn batch_ssm(&mut self, weights: &SsmWeights) -> &mut modeled::BatchPipeline {
-        self.batch_ssm
-            .get_or_insert_with(|| modeled::BatchPipeline::new(weights))
     }
 }
 
