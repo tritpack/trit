@@ -2,6 +2,7 @@
 
 mod fast;
 mod modeled;
+mod probe;
 
 use std::{
     fs::File,
@@ -91,9 +92,10 @@ pub fn compress_with_threads(
     compress_inner(input, output, chunk_log2, threads, None)
 }
 
-/// Tries both baseline and SSM modeling for every chunk. The smallest payload
-/// wins, preferring stored, then baseline, then SSM on ties. The archive
-/// references the external weights only if an SSM chunk is emitted.
+/// Tries baseline modeling for every chunk and SSM modeling unless a prefix
+/// probe suggests the chunk is incompressible. The smallest payload wins,
+/// preferring stored, then baseline, then SSM on ties. The archive references
+/// the external weights only if an SSM chunk is emitted.
 pub fn compress_with_weights(
     input: impl Read,
     output: impl Write,
@@ -110,7 +112,7 @@ pub fn compress_with_weights(
     )
 }
 
-/// Tries the embedded fast SSM model alongside the stored and baseline modes.
+/// Like [compress_with_weights], but with the embedded fast SSM model.
 pub fn compress_best(
     input: impl Read,
     output: impl Write,
@@ -578,6 +580,7 @@ impl Lane {
     }
 
     fn encode(&mut self, raw: &[u8], options: Option<(SsmMode, &SsmWeights)>) -> (u8, Vec<u8>) {
+        let options = options.filter(|_| !probe::likely_incompressible(raw));
         let mut probabilities = std::mem::take(&mut self.probabilities);
         let (baseline, ssm) = match options {
             Some((SsmMode::Fast, weights)) => {

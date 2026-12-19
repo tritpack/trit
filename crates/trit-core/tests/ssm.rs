@@ -77,6 +77,29 @@ fn fast_best_round_trips_empty_random_repetitive_and_text() {
 }
 
 #[test]
+fn incompressible_chunks_use_the_ordinary_fallback() {
+    let weights = SsmWeights::parse(TINY).unwrap();
+    let chunk_log2 = 14;
+    let random = fixtures::seeded_bytes(1 << chunk_log2);
+    let mut media_like = random.clone();
+    media_like[..12].copy_from_slice(b"RIFF\x00\x00\x00\x00WEBP");
+    for raw in [random, media_like] {
+        let mut baseline = Vec::new();
+        compress_with_threads(raw.as_slice(), &mut baseline, chunk_log2, 1).unwrap();
+        assert_header(&baseline, 1, None);
+        assert_eq!(modes(&baseline[HEADER_LEN..]), [0]);
+
+        assert_eq!(encode(&raw, chunk_log2, 2, &weights), baseline);
+        let mut best = Vec::new();
+        compress_best(raw.as_slice(), &mut best, chunk_log2, 2).unwrap();
+        assert_eq!(best, baseline);
+        let mut restored = Vec::new();
+        decompress(best.as_slice(), &mut restored).unwrap();
+        assert_eq!(restored, raw);
+    }
+}
+
+#[test]
 fn fast_mode_requires_its_header_and_matching_weights() {
     let raw = fixtures::fast_ssm_records();
     let raw = raw.as_bytes();
