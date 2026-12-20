@@ -177,6 +177,28 @@ fn v17_rejects_mismatched_flag_and_v16_chunk_mode() {
 }
 
 #[test]
+fn v17_pipeline_preserves_archive_bytes_at_every_thread_count() {
+    let mut raw = Vec::new();
+    for i in 0..21 {
+        let mut chunk = fixtures::seeded_bytes(4096);
+        chunk[..i * 173].fill(i as u8);
+        raw.extend(chunk);
+    }
+    raw.extend(b"partial final chunk");
+
+    let mut expected = Vec::new();
+    compress_default_with_threads(raw.as_slice(), &mut expected, 12, 1).unwrap();
+    for threads in [1, 2, 4, 8] {
+        let mut archive = Vec::new();
+        compress_default_with_threads(raw.as_slice(), &mut archive, 12, threads).unwrap();
+        assert_eq!(archive, expected);
+        let mut decoded = Vec::new();
+        decompress_with_threads(archive.as_slice(), &mut decoded, threads).unwrap();
+        assert_eq!(decoded, raw);
+    }
+}
+
+#[test]
 fn parallel_decode_reports_first_corrupt_chunk_in_order() {
     let mut archive = encode(&vec![b'x'; 8192], 2);
     let payload_len =
