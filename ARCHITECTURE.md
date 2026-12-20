@@ -128,15 +128,31 @@ depend only on the embedding and fixed weights, and uses avx2 vector kernels on
 x86-64 with portable integer kernels elsewhere. tests compare every optimized
 path against the scalar reference equations.
 
-v1.3 through v1.5 moved the end-to-end bottlenecks at both tiers:
+v1.3 through v1.6 moved the end-to-end bottlenecks at both tiers:
 
 - everyday speed: replacing the bit-level default with byte-level lz77 and
-  four-way interleaved static byte rans lifted single-thread canterbury
-  throughput from 2.54 / 2.46 mb/s (encode / decode) to 56.36 / 71.79 mb/s in
-  5.00 mib peak rss.
+  four-way interleaved static byte rans shifted the trade-off toward throughput.
 - archival speed and memory: batching four independent mode 5 streams for simd,
   sizing match tables to `2^20` entries per lane, reusing encoder buffers and
-  fallback predictors, and fast-failing incompressible chunks lifted
-  single-thread `--best` encode on canterbury from 0.134 mb/s in v1.0 to 1.26
-  mb/s in v1.5.0 while cutting encode peak rss to 38.09 mib (below both
-  `trit --baseline` at 55.75 mib and `xz -9e` at 44.25 mib).
+  fallback predictors, and fast-failing incompressible chunks reduced
+  encoding cost while retaining the stronger archival model.
+
+the overall canterbury results below are from the
+[v1.6 rss suite](README.md#measured-v16-benchmarks), run on 2026-12-20 at
+`bc1d778` on a 4-vcpu intel xeon ubuntu 22.04.5 vm. each codec ran five
+single-threaded round trips per file.
+
+| codec | compressed bytes | ratio | encode mb/s | decode mb/s | encode peak rss mib | decode peak rss mib |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| trit | 678068 | 0.2412 | 56.72 | 74.94 | 4.75 | 4.12 |
+| trit --baseline | 524046 | 0.1864 | 2.60 | 2.53 | 55.75 | 37.00 |
+| trit --best | 495596 | 0.1763 | 1.25 | 2.27 | 38.10 | 36.00 |
+| zstd -3 | 635691 | 0.2262 | 77.03 | 104.34 | 4.12 | 3.12 |
+| zstd -19 | 524402 | 0.1866 | 3.27 | 97.66 | 20.25 | 3.12 |
+| xz -6 | 492276 | 0.1751 | 3.34 | 52.62 | 27.25 | 2.75 |
+| xz -9e | 493080 | 0.1754 | 1.82 | 54.07 | 44.25 | 2.75 |
+
+on the separate [32 mib scaling fixture](README.md#32-mib-thread-scaling),
+four threads raised default encode throughput from 163.24 to 221.05 mb/s
+and decode throughput from 221.21 to 251.20 mb/s, with five runs per pass.
+encode peak rss rose from 5.38 to 12.50 mib.
