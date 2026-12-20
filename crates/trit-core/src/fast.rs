@@ -147,7 +147,7 @@ fn find_match<const LAZY: bool>(
     Some(Match { prev, len })
 }
 
-fn match_tail(raw: &[u8], prev: usize, pos: usize) -> usize {
+pub(super) fn match_tail(raw: &[u8], prev: usize, pos: usize) -> usize {
     let mut a = &raw[prev..];
     let mut b = &raw[pos..];
     while let Some((word, rest)) = b.split_first_chunk::<8>() {
@@ -166,14 +166,22 @@ fn match_tail(raw: &[u8], prev: usize, pos: usize) -> usize {
     raw.len() - pos - b.len() + tail
 }
 
-struct BitWriter<'a> {
+pub(super) struct BitWriter<'a> {
     bytes: &'a mut Vec<u8>,
     buf: u32,
     count: u32,
 }
 
-impl BitWriter<'_> {
-    fn put(&mut self, value: usize, width: u32) {
+impl<'a> BitWriter<'a> {
+    pub(super) fn new(bytes: &'a mut Vec<u8>) -> Self {
+        Self {
+            bytes,
+            buf: 0,
+            count: 0,
+        }
+    }
+
+    pub(super) fn put(&mut self, value: usize, width: u32) {
         self.buf |= (value as u32) << self.count;
         self.count += width;
         while self.count >= 8 {
@@ -183,14 +191,14 @@ impl BitWriter<'_> {
         }
     }
 
-    fn finish(self) {
+    pub(super) fn finish(self) {
         if self.count != 0 {
             self.bytes.push(self.buf as u8);
         }
     }
 }
 
-fn encode_length(value: usize, limit: usize, bits: &mut BitWriter<'_>) -> u8 {
+pub(super) fn encode_length(value: usize, limit: usize, bits: &mut BitWriter<'_>) -> u8 {
     if value < limit {
         value as u8
     } else {
@@ -200,14 +208,26 @@ fn encode_length(value: usize, limit: usize, bits: &mut BitWriter<'_>) -> u8 {
     }
 }
 
-struct BitReader<'a> {
+pub(super) struct BitReader<'a> {
     bytes: &'a [u8],
     buf: u64,
     count: u32,
 }
 
-impl BitReader<'_> {
-    fn value(&mut self, width: u32) -> io::Result<usize> {
+impl<'a> BitReader<'a> {
+    pub(super) fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            buf: 0,
+            count: 0,
+        }
+    }
+
+    pub(super) fn is_finished(&self) -> bool {
+        self.bytes.is_empty() && self.count < 8 && self.buf == 0
+    }
+
+    pub(super) fn value(&mut self, width: u32) -> io::Result<usize> {
         if width > u32::from(MAX_CHUNK_LOG2) {
             return Err(invalid("invalid fast chunk sequence code"));
         }
@@ -235,7 +255,7 @@ impl BitReader<'_> {
         Ok(value as usize)
     }
 
-    fn length(&mut self, code: u8, limit: u32) -> io::Result<usize> {
+    pub(super) fn length(&mut self, code: u8, limit: u32) -> io::Result<usize> {
         let code = u32::from(code);
         if code < limit {
             Ok(code as usize)

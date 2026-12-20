@@ -77,7 +77,7 @@ xz-utils` on debian or ubuntu). macos uses the system time utility. missing zstd
 or xz executables are noted and skipped. trit is located beside trit-bench or
 on the executable search path; use `--trit-bin path` to override it.
 
-this mode compares trit (v1.3 fast), trit --baseline, trit --best (v1.4),
+this mode compares trit (v1.6 fast), trit --baseline, trit --best,
 zstd -3, zstd -19, xz -6 and xz -9e. it groups files as text/code, mixed or
 binary by name and extension. a supplied corpus directory replaces the small,
 seeded generated set. for a single-thread comparison, leave `--threads` at its

@@ -140,8 +140,8 @@ pub fn load_corpus(dir: &Path) -> io::Result<Vec<Sample>> {
 #[derive(Clone, Copy)]
 enum Codec {
     /// v1.1 baseline with this many threads; 1 is sequential.
+    TritBaseline(usize),
     Trit(usize),
-    TritFast(usize),
     TritSsm,
     Zstd(i32),
     Xz(u32),
@@ -150,10 +150,10 @@ enum Codec {
 impl Codec {
     fn name(self) -> String {
         match self {
+            Self::TritBaseline(1) => "trit --baseline".into(),
+            Self::TritBaseline(threads) => format!("trit --baseline --threads {threads}"),
             Self::Trit(1) => "trit".into(),
             Self::Trit(threads) => format!("trit --threads {threads}"),
-            Self::TritFast(1) => "trit-fast".into(),
-            Self::TritFast(threads) => format!("trit-fast --threads {threads}"),
             Self::TritSsm => "trit SSM (CPU smoke)".into(),
             Self::Zstd(3) => "zstd -3".into(),
             Self::Zstd(_) => "zstd -19".into(),
@@ -164,7 +164,7 @@ impl Codec {
     }
     fn compress(self, input: &[u8], smoke: &trit_core::SsmWeights) -> io::Result<Vec<u8>> {
         match self {
-            Self::Trit(threads) => {
+            Self::TritBaseline(threads) => {
                 let mut out = Vec::new();
                 trit_core::compress_with_threads(
                     input,
@@ -174,9 +174,9 @@ impl Codec {
                 )?;
                 Ok(out)
             }
-            Self::TritFast(threads) => {
+            Self::Trit(threads) => {
                 let mut out = Vec::new();
-                trit_core::compress_fast_with_threads(
+                trit_core::compress_default_with_threads(
                     input,
                     &mut out,
                     trit_core::DEFAULT_FAST_CHUNK_LOG2,
@@ -210,7 +210,7 @@ impl Codec {
     fn decompress(self, input: &[u8], smoke: &trit_core::SsmWeights) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
         match self {
-            Self::Trit(threads) | Self::TritFast(threads) => {
+            Self::Trit(threads) | Self::TritBaseline(threads) => {
                 trit_core::decompress_with_threads(input, &mut out, threads)?;
             }
             Self::TritSsm => trit_core::decompress_with_weights(input, &mut out, 1, Some(smoke))?,
@@ -302,8 +302,8 @@ pub fn benchmark(samples: &[Sample], runs: usize, threads: usize) -> io::Result<
         markdown: "| File | Codec | Original bytes | Compressed bytes | Ratio (compressed/original) | Compress MB/s | Decompress MB/s |\n| --- | --- | ---: | ---: | ---: | ---: | ---: |\n".into(),
         csv: "file,codec,original_bytes,compressed_bytes,ratio_compressed_over_original,compress_MB_s,decompress_MB_s\n".into(),
     };
-    let threaded = (threads > 1).then_some([Codec::Trit(threads), Codec::TritFast(threads)]);
-    let codecs = [Codec::Trit(1), Codec::TritFast(1)]
+    let threaded = (threads > 1).then_some([Codec::Trit(threads), Codec::TritBaseline(threads)]);
+    let codecs = [Codec::Trit(1), Codec::TritBaseline(1)]
         .into_iter()
         .chain(threaded.into_iter().flatten())
         .chain([
@@ -367,7 +367,8 @@ mod tests {
         assert_eq!(report.csv.lines().count(), 57);
         assert_eq!(report.markdown.matches("| TOTAL |").count(), 8);
         assert_eq!(report.markdown.matches("| N/A |").count(), 8);
-        assert_eq!(report.markdown.matches("| trit-fast |").count(), 7);
+        assert_eq!(report.markdown.matches("| trit |").count(), 7);
+        assert_eq!(report.markdown.matches("| trit --baseline |").count(), 7);
         assert_eq!(report.markdown.matches("| zpaq -m5 |").count(), 7);
         assert_eq!(
             report.markdown.matches("| trit SSM (CPU smoke) |").count(),
@@ -377,7 +378,10 @@ mod tests {
         assert_eq!(report.markdown.matches("| TOTAL |").count(), 10);
         assert_eq!(report.markdown.matches("| trit --threads 3 |").count(), 7);
         assert_eq!(
-            report.markdown.matches("| trit-fast --threads 3 |").count(),
+            report
+                .markdown
+                .matches("| trit --baseline --threads 3 |")
+                .count(),
             7
         );
         assert!(report.csv.contains("ratio_compressed_over_original"));
@@ -403,7 +407,7 @@ mod tests {
         assert!(
             report
                 .markdown
-                .contains("| generated/multi-chunk-32m | trit-fast |")
+                .contains("| generated/multi-chunk-32m | trit |")
         );
         assert!(report.markdown.contains("| TOTAL | zpaq -m5 | 0 | 0 |"));
         assert!(
@@ -422,8 +426,8 @@ mod tests {
         for codec in [
             Codec::Trit(1),
             Codec::Trit(2),
-            Codec::TritFast(1),
-            Codec::TritFast(2),
+            Codec::TritBaseline(1),
+            Codec::TritBaseline(2),
             Codec::TritSsm,
             Codec::Zstd(3),
             Codec::Xz(6),

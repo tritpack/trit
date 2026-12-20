@@ -1,12 +1,13 @@
-# .trit format, version 1.5
+# .trit format, version 1.6
 
-All framing integers are unsigned and big-endian, with no alignment or padding.
-Readers accept major 1, minor 0 through 5. Versions 1.0 and 1.1 apply the same
+all framing integers are unsigned and big-endian, with no alignment or padding.
+readers accept major 1, minor 0 through 6. versions 1.0 and 1.1 apply the same
 mode rules, including baseline modeled mode under a 1.0 header. Historical 1.0
-writers emitted only stored chunks. The byte LZ77 writer always emits 1.3, even for
-empty or all-stored archives. The baseline and weights-enabled writers emit
+writers emitted only stored chunks. the default byte lz77 writer emits 1.6, even
+for empty or all-stored archives. the legacy fast api still emits 1.3.
+the baseline and weights-enabled writers emit
 1.1 unless the archive contains at least one SSM-modeled chunk, in which case
-they emit 1.2. The `--best` writer emits 1.5 if a chunk selects batched SSM,
+they emit 1.2. the `--best` writer emits 1.5 if a chunk selects batched ssm,
 otherwise it emits the same 1.1 archive as the baseline writer.
 
 ## Header (46 bytes)
@@ -14,8 +15,8 @@ otherwise it emits the same 1.1 archive as the baseline writer.
 | Field | Bytes | Value |
 | --- | ---: | --- |
 | Magic | 4 | ASCII `TRIT` |
-| Major, minor | 2 | One byte each: 1, then 0–5 |
-| Flags | 2 | Zero in 1.0 and 1.1; `SSM_FLAG = 1` in 1.2; `FAST_FLAG = 2` in 1.3; `FAST_SSM_FLAG = 4` in 1.4; `BATCH_SSM_FLAG = 8` in 1.5 |
+| major, minor | 2 | one byte each: 1, then 0 through 6 |
+| flags | 2 | zero in 1.0 and 1.1; `SSM_FLAG = 1` in 1.2; `FAST_FLAG = 2` in 1.3; `FAST_SSM_FLAG = 4` in 1.4; `BATCH_SSM_FLAG = 8` in 1.5; `FAST_V2_FLAG = 16` in 1.6 |
 | Chunk log2 | 1 | Maximum chunk size is `2^chunk_log2` bytes (0–22); `DEFAULT_FAST_CHUNK_LOG2 = 20` (1 MiB) for byte LZ77, 22 (4 MiB) otherwise |
 | Model ID | 1 | 1 (ternary micro-SSM arch v1) in 1.2, 1.4 and 1.5; zero otherwise |
 | Weights hash | 32 | SHA-256 of the whole external or bundled `.tssm` file in 1.2, 1.4 and 1.5; all zero otherwise |
@@ -26,10 +27,10 @@ otherwise it emits the same 1.1 archive as the baseline writer.
 | Field | Bytes | Value |
 | --- | ---: | --- |
 | Raw length | 4 | 1 to the maximum chunk size, inclusive |
-| Mode | 1 | 0 for stored; 1 for baseline modeled; 2 for SSM-modeled; 3 for byte LZ77 + rANS; 4 for fast SSM; 5 for batched SSM |
+| mode | 1 | 0 for stored; 1 for baseline modeled; 2 for ssm-modeled; 3 for byte lz77 + rans; 4 for fast ssm; 5 for batched ssm; 6 for byte lz77 + 10-bit rans |
 | Payload length | 4 | Equal to raw length for stored; nonzero and less than raw length otherwise |
 | Raw CRC32C | 4 | CRC32C of the uncompressed chunk |
-| Payload | Payload length | Unmodified bytes for mode 0; binary rANS for modes 1, 2 and 4; sequence payload below for mode 3; four binary rANS streams for mode 5 |
+| payload | payload length | unmodified bytes for mode 0; binary rans for modes 1, 2 and 4; sequence payload below for modes 3 and 6; four binary rans streams for mode 5 |
 
 The encoder fills each chunk to its maximum size except for the last.
 Readers also accept shorter intermediate chunks.
@@ -113,6 +114,23 @@ renormalization stream. Each state is in `[2^23, 2^31)`. Decode symbol index
 `state = freq * floor(state / 4096) + slot - start`. While the state is below
 `2^23`, shift it left by eight and OR in the next renormalization byte.
 All states must finish at `2^23` with no remaining bytes.
+
+### mode 6: byte lz77 with repeat offsets and 10-bit byte rans
+
+mode 6 requires a 1.6 header with flag 16, model id zero, and a zero weights
+hash. modes 0 and 1 are unchanged; modes 2 through 5 are invalid in 1.6.
+the default writer stores the chunk if the compressed payload is not smaller.
+
+mode 6 uses the mode 3 payload layout, literal-length codes, and extra-bit
+packing. match-length codes represent the match length minus 3, rather than
+minus 4. the three repeat offsets start at `[1, 4, 8]` in each chunk.
+offset codes 0, 1 and 2 select that repeat entry without consuming bits, then
+move it to the front, preserving the order of the other entries. for code
+`3 + b`, read `b` bits and add `2^b` to get the offset, then prepend it to
+the repeat list, dropping the last entry.
+
+the byte rans stream tags, tables, state bounds, and interleaving are the same
+as in mode 3, but the total frequency and state divisor are 1024 instead of 4096.
 
 ### Mode 4: fast ternary SSM with adaptive probability map
 

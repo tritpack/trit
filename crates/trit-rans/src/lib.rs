@@ -7,6 +7,7 @@
 //! use an outer checksum to detect arbitrary corruption.
 
 pub mod byte_rans;
+pub mod fast_rans;
 
 /// Probability precision (a total frequency of 4096).
 pub const PROB_BITS: u32 = 12;
