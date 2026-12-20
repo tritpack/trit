@@ -361,7 +361,8 @@ fn copy_match(raw: &mut [u8], src: usize, dst: usize, len: usize, offset: usize)
             raw.copy_within(src + 8..src + 16, dst + 8);
         }
     } else if offset >= len {
-        raw.copy_within(src..src + len, dst);
+        let (history, output) = raw.split_at_mut(dst);
+        output[..len].copy_from_slice(&history[src..src + len]);
     } else if offset == 1 {
         let byte = raw[src];
         raw[dst..dst + len].fill(byte);
@@ -379,6 +380,13 @@ fn copy_match(raw: &mut [u8], src: usize, dst: usize, len: usize, offset: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonoverlapping_match_copies_exactly_to_the_end_of_the_chunk() {
+        let mut raw = *b"abcdefghijklmnopqrst_________";
+        copy_match(&mut raw, 4, 20, 9, 16);
+        assert_eq!(&raw, b"abcdefghijklmnopqrstefghijklm");
+    }
 
     #[test]
     fn long_probe_finds_a_match_evicted_from_the_short_bucket() {

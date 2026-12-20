@@ -12,7 +12,7 @@ use std::{
 
 use crc32c::crc32c;
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
+use ring::digest::{Context, SHA256};
 use trit_ssm::{BASELINE_MODEL_ID, BatchedSsmWeights, Order1, TernarySsm};
 
 pub use trit_ssm::tssm::Tssm as SsmWeights;
@@ -38,6 +38,8 @@ const FAST_MINOR: u8 = 3;
 const FAST_FLAG: u16 = 2;
 const FAST_V2_MINOR: u8 = 6;
 const FAST_V2_FLAG: u16 = 16;
+const FAST_V2_BLAKE3_MINOR: u8 = 7;
+const FAST_V2_BLAKE3_FLAG: u16 = 32;
 const HEADER_LEN: usize = 42;
 const FRAME_FIELDS_LEN: usize = 9;
 const STORED: u8 = 0;
@@ -47,6 +49,7 @@ const FAST_LZ_RANS: u8 = 3;
 const FAST_SSM_MODELED: u8 = 4;
 const BATCH_SSM_MODELED: u8 = 5;
 const FAST_V2_LZ_RANS: u8 = 6;
+const FAST_V2_BLAKE3_LZ_RANS: u8 = 7;
 const END: u8 = 0xff;
 
 #[derive(Clone, Copy)]
@@ -167,7 +170,7 @@ pub fn compress_fast_with_threads(
     compress_lz(input, output, chunk_log2, threads, FastMode::V1)
 }
 
-/// writes a deterministic v1.6 archive in independent chunks.
+/// writes a deterministic v1.7 archive in independent chunks.
 pub fn compress_default(input: impl Read, output: impl Write) -> io::Result<()> {
     compress_default_with_threads(input, output, DEFAULT_FAST_CHUNK_LOG2, 0)
 }
@@ -182,13 +185,24 @@ pub fn compress_default_with_threads(
     chunk_log2: u8,
     threads: usize,
 ) -> io::Result<()> {
+    compress_lz(input, output, chunk_log2, threads, FastMode::V2Blake3)
+}
+
+/// writes a v1.6 archive for compatibility with older readers.
+pub fn compress_fast_v2_with_threads(
+    input: impl Read,
+    output: impl Write,
+    chunk_log2: u8,
+    threads: usize,
+) -> io::Result<()> {
     compress_lz(input, output, chunk_log2, threads, FastMode::V2)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum FastMode {
     V1,
     V2,
+    V2Blake3,
 }
 
 impl FastMode {
@@ -196,8 +210,59 @@ impl FastMode {
         match self {
             Self::V1 => (FAST_MINOR, FAST_FLAG),
             Self::V2 => (FAST_V2_MINOR, FAST_V2_FLAG),
+            Self::V2Blake3 => (FAST_V2_BLAKE3_MINOR, FAST_V2_BLAKE3_FLAG),
         }
     }
+
+    fn frame(self) -> u8 {
+        match self {
+            Self::V1 => FAST_LZ_RANS,
+            Self::V2 => FAST_V2_LZ_RANS,
+            Self::V2Blake3 => FAST_V2_BLAKE3_LZ_RANS,
+        }
+    }
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "keep legacy sha-256 allocation-free"
+)]
+enum TrailerDigest {
+    Sha256(Context),
+    Blake3(Box<blake3::Hasher>),
+}
+
+impl TrailerDigest {
+    fn new(mode: Option<FastMode>) -> Self {
+        match mode {
+            Some(FastMode::V2Blake3) => Self::Blake3(Box::default()),
+            _ => Self::Sha256(Context::new(&SHA256)),
+        }
+    }
+
+    fn update(&mut self, raw: &[u8]) {
+        match self {
+            Self::Sha256(hash) => hash.update(raw),
+            Self::Blake3(hash) => {
+                hash.update(raw);
+            }
+        }
+    }
+
+    fn finish(self) -> [u8; 32] {
+        match self {
+            Self::Sha256(hash) => hash.finish().as_ref().try_into().unwrap(),
+            Self::Blake3(hash) => *hash.finalize().as_bytes(),
+        }
+    }
+}
+
+fn write_trailer(output: &mut impl Write, total_len: u64, digest: TrailerDigest) -> io::Result<()> {
+    let mut trailer = [0; 41];
+    trailer[0] = END;
+    trailer[1..9].copy_from_slice(&total_len.to_be_bytes());
+    trailer[9..].copy_from_slice(&digest.finish());
+    output.write_all(&trailer)
 }
 
 fn compress_lz(
@@ -220,7 +285,7 @@ fn compress_lz(
     output.write_all(&crc32c(&header).to_be_bytes())?;
 
     let mut jobs: Vec<EncodeJob> = Vec::new();
-    let mut sha = Sha256::new();
+    let mut digest = TrailerDigest::new(Some(mode));
     let mut total_len = 0;
     let mut eof = false;
     while !eof {
@@ -240,18 +305,14 @@ fn compress_lz(
         }
 
         workers.run(&mut jobs[..batch], |lane, job| {
-            let frame = match mode {
-                FastMode::V1 => {
-                    job.encoded = lane.fast().encode(&job.raw);
-                    FAST_LZ_RANS
-                }
-                FastMode::V2 => {
+            match mode {
+                FastMode::V1 => job.encoded = lane.fast().encode(&job.raw),
+                FastMode::V2 | FastMode::V2Blake3 => {
                     lane.fast_v2_encoder.encode(&job.raw, &mut job.encoded);
-                    FAST_V2_LZ_RANS
                 }
-            };
+            }
             job.mode = if job.encoded.len() < job.raw.len() {
-                frame
+                mode.frame()
             } else {
                 STORED
             };
@@ -260,7 +321,7 @@ fn compress_lz(
         for job in &jobs[..batch] {
             let raw_len = job.raw.len();
             total_len = add_length(total_len, raw_len)?;
-            sha.update(&job.raw);
+            digest.update(&job.raw);
             let payload = if job.mode == STORED {
                 &job.raw
             } else {
@@ -276,11 +337,7 @@ fn compress_lz(
         }
     }
 
-    let mut trailer = [0; 41];
-    trailer[0] = END;
-    trailer[1..9].copy_from_slice(&total_len.to_be_bytes());
-    trailer[9..].copy_from_slice(&sha.finalize());
-    output.write_all(&trailer)
+    write_trailer(&mut output, total_len, digest)
 }
 
 fn compress_inner(
@@ -304,7 +361,7 @@ fn compress_inner(
     let mut pending = None;
 
     let mut jobs: Vec<EncodeJob> = Vec::new();
-    let mut sha = Sha256::new();
+    let mut digest = TrailerDigest::new(None);
     let mut total_len = 0;
     loop {
         let mut batch = 0;
@@ -341,7 +398,7 @@ fn compress_inner(
             let payload = job.raw.as_slice();
             let len = payload.len();
             total_len = add_length(total_len, len)?;
-            sha.update(payload);
+            digest.update(payload);
 
             let encoded = if job.mode == STORED {
                 payload
@@ -377,11 +434,7 @@ fn compress_inner(
         write_header(&mut output, chunk_log2, None)?;
         flush_pending(&mut output, pending)?;
     }
-    let mut trailer = [0; 41];
-    trailer[0] = END;
-    trailer[1..9].copy_from_slice(&total_len.to_be_bytes());
-    trailer[9..].copy_from_slice(&sha.finalize());
-    output.write_all(&trailer)
+    write_trailer(&mut output, total_len, digest)
 }
 
 fn flush_pending(output: &mut impl Write, pending: Option<File>) -> io::Result<()> {
@@ -485,7 +538,7 @@ fn decompress_inner(
         .filter(|_| !independent_batch && matches!(header.ssm, Some((SsmMode::Batch, _))))
         .map(|weights| BatchedSsmWeights::new(weights.clone()));
     let mut jobs: Vec<DecodeJob> = Vec::new();
-    let mut sha = Sha256::new();
+    let mut digest = TrailerDigest::new(header.fast);
     let mut total_len = 0;
 
     loop {
@@ -516,7 +569,9 @@ fn decompress_inner(
                     .ssm(matching_weights.unwrap())
                     .decode(&job.payload, &mut job.chunk),
                 FAST_LZ_RANS => fast::decode(&job.payload, &mut job.chunk),
-                FAST_V2_LZ_RANS => lane.fast_v2_decoder.decode(&job.payload, &mut job.chunk),
+                FAST_V2_LZ_RANS | FAST_V2_BLAKE3_LZ_RANS => {
+                    lane.fast_v2_decoder.decode(&job.payload, &mut job.chunk)
+                }
                 FAST_SSM_MODELED => {
                     let (baseline, fast_ssm) = lane.fast_ssm(matching_weights.unwrap());
                     fast_ssm.decode(baseline, &job.payload, &mut job.chunk)
@@ -544,11 +599,11 @@ fn decompress_inner(
         for job in &mut jobs[..batch] {
             std::mem::replace(&mut job.result, Ok(()))?;
             total_len = add_length(total_len, job.chunk.len())?;
-            sha.update(&job.chunk);
+            digest.update(&job.chunk);
             output.write_all(&job.chunk)?;
         }
         if stop? {
-            return verify_trailer(&mut input, total_len, sha);
+            return verify_trailer(&mut input, total_len, digest);
         }
     }
 }
@@ -612,8 +667,8 @@ fn read_frame(
     let fields = read_array::<FRAME_FIELDS_LEN>(input)?;
     match fields[0] {
         STORED | MODELED => {}
-        FAST_LZ_RANS if header.fast == Some(FastMode::V1) => {}
-        FAST_V2_LZ_RANS if header.fast == Some(FastMode::V2) => {}
+        mode @ (FAST_LZ_RANS | FAST_V2_LZ_RANS | FAST_V2_BLAKE3_LZ_RANS)
+            if header.fast.is_some_and(|fast| fast.frame() == mode) => {}
         SSM_MODELED | FAST_SSM_MODELED | BATCH_SSM_MODELED => {
             let Some((_, hash)) = header.ssm.filter(|(mode, _)| mode.frame() == fields[0]) else {
                 return Err(invalid(match fields[0] {
@@ -827,13 +882,14 @@ fn read_header(input: &mut impl Read) -> io::Result<Header> {
     if &header[..4] != MAGIC {
         return Err(invalid("invalid .trit magic"));
     }
-    if header[4] != 1 || header[5] > FAST_V2_MINOR {
+    if header[4] != 1 || header[5] > FAST_V2_BLAKE3_MINOR {
         return Err(invalid("unsupported .trit version"));
     }
     let flags = u16::from_be_bytes(header[6..8].try_into().unwrap());
     let fast = match header[5] {
         FAST_MINOR => Some(FastMode::V1),
         FAST_V2_MINOR => Some(FastMode::V2),
+        FAST_V2_BLAKE3_MINOR => Some(FastMode::V2Blake3),
         _ => None,
     };
     let mode = match header[5] {
@@ -864,6 +920,7 @@ fn read_header(input: &mut impl Read) -> io::Result<Header> {
                 return Err(invalid(match mode {
                     FastMode::V1 => "unsupported header flags for .trit version 1.3",
                     FastMode::V2 => "unsupported header flags for .trit version 1.6",
+                    FastMode::V2Blake3 => "unsupported header flags for .trit version 1.7",
                 }));
             }
             None if flags != 0 => return Err(invalid("unsupported header flags")),
@@ -890,14 +947,18 @@ fn ssm_header_error(message: &str, hash: &[u8; 32]) -> io::Error {
     )
 }
 
-fn verify_trailer(input: &mut impl Read, total_len: u64, sha: Sha256) -> io::Result<()> {
+fn verify_trailer(input: &mut impl Read, total_len: u64, digest: TrailerDigest) -> io::Result<()> {
     let expected_len = u64::from_be_bytes(read_array(input)?);
     let expected_hash = read_array::<32>(input)?;
     if total_len != expected_len {
         return Err(invalid("trailer uncompressed length mismatch"));
     }
-    if sha.finalize()[..] != expected_hash {
-        return Err(invalid("trailer SHA-256 mismatch"));
+    let mismatch = match &digest {
+        TrailerDigest::Sha256(_) => "trailer SHA-256 mismatch",
+        TrailerDigest::Blake3(_) => "trailer BLAKE3 mismatch",
+    };
+    if digest.finish() != expected_hash {
+        return Err(invalid(mismatch));
     }
     if fill_chunk(input, &mut [0])? != 0 {
         return Err(invalid("trailing bytes after .trit trailer"));
