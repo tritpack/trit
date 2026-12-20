@@ -153,7 +153,6 @@ single-threaded round trips per file.
 | xz -9e | 493080 | 0.1754 | 1.82 | 54.07 | 44.25 | 2.75 |
 
 on the separate [32 mib scaling fixture](README.md#32-mib-thread-scaling),
-four threads raised default decode throughput from 221.21 to 253.75 mb/s
-but reduced measured encode throughput from 163.24 to 145.18 mb/s. the
-four-thread result is one run, compared with five single-threaded runs;
-encode peak rss rose from 5.38 to 12.38 mib.
+four threads raised default encode throughput from 163.24 to 221.05 mb/s
+and decode throughput from 221.21 to 251.20 mb/s, with five runs per pass.
+encode peak rss rose from 5.38 to 12.50 mib.

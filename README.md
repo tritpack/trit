@@ -68,9 +68,9 @@ with 38.10 mib peak encode rss.
 
 the same machine ran a separate rss suite on the 33,554,432-byte
 `multi-chunk-32m` fixture, a seeded mix of text, records, and random bytes.
-these results are not included in the canterbury totals. the first pass used
-five single-threaded runs per codec; the second used one run with four threads
-for each trit mode. zstd and xz stayed single-threaded in both passes.
+these results are not included in the canterbury totals. both passes used
+five runs per codec, with one thread in the first pass and four threads for
+each trit mode in the second. zstd and xz stayed single-threaded in both passes.
 
 | pass (trit threads) | codec | original bytes | compressed bytes | ratio | encode mb/s | decode mb/s | encode peak rss mib | decode peak rss mib |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -81,13 +81,13 @@ for each trit mode. zstd and xz stayed single-threaded in both passes.
 | 1 (5 runs) | zstd -19 | 33554432 | 7541212 | 0.2247 | 2.05 | 640.64 | 91.50 | 10.38 |
 | 1 (5 runs) | xz -6 | 33554432 | 7272964 | 0.2168 | 2.03 | 77.86 | 95.00 | 9.75 |
 | 1 (5 runs) | xz -9e | 33554432 | 7248360 | 0.2160 | 1.60 | 76.22 | 354.50 | 33.75 |
-| 4 (1 run) | trit | 33554432 | 10941008 | 0.3261 | 145.18 | 253.75 | 12.38 | 10.75 |
-| 4 (1 run) | trit --baseline | 33554432 | 7871220 | 0.2346 | 10.23 | 9.03 | 425.33 | 167.25 |
-| 4 (1 run) | trit --best | 33554432 | 7666548 | 0.2285 | 4.46 | 7.00 | 413.13 | 110.38 |
-| 4 (1 run) | zstd -3 | 33554432 | 9577298 | 0.2854 | 321.51 | 575.21 | 5.50 | 4.38 |
-| 4 (1 run) | zstd -19 | 33554432 | 7541212 | 0.2247 | 2.00 | 648.31 | 91.38 | 10.38 |
-| 4 (1 run) | xz -6 | 33554432 | 7272964 | 0.2168 | 2.01 | 80.64 | 95.00 | 9.75 |
-| 4 (1 run) | xz -9e | 33554432 | 7248360 | 0.2160 | 1.52 | 79.06 | 354.50 | 33.75 |
+| 4 (5 runs) | trit | 33554432 | 10941008 | 0.3261 | 221.05 | 251.20 | 12.50 | 11.00 |
+| 4 (5 runs) | trit --baseline | 33554432 | 7871220 | 0.2346 | 9.43 | 9.77 | 426.26 | 167.50 |
+| 4 (5 runs) | trit --best | 33554432 | 7666548 | 0.2285 | 4.96 | 6.65 | 416.17 | 110.50 |
+| 4 (5 runs) | zstd -3 | 33554432 | 9577298 | 0.2854 | 333.89 | 705.86 | 5.50 | 4.38 |
+| 4 (5 runs) | zstd -19 | 33554432 | 7541212 | 0.2247 | 1.92 | 607.53 | 91.50 | 10.38 |
+| 4 (5 runs) | xz -6 | 33554432 | 7272964 | 0.2168 | 1.97 | 80.86 | 95.00 | 9.75 |
+| 4 (5 runs) | xz -9e | 33554432 | 7248360 | 0.2160 | 1.42 | 75.79 | 354.50 | 33.75 |
 
 to reproduce:
 
@@ -103,7 +103,7 @@ for the scaling runs, write
 `trit_bench::multi_chunk(trit_bench::MULTI_CHUNK_LEN)` from the
 [fixture generator](crates/trit-bench/src/lib.rs) as `multi-chunk-32m` in a
 directory by itself and pass that directory as `--corpus-dir`. use
-`--runs 5 --threads 1` and then `--runs 1 --threads 4`. the rss suite
+`--runs 5 --threads 1` and then `--runs 5 --threads 4`. the rss suite
 labels the staged fixture as binary because the filename has no extension.
 
 ## install
