@@ -195,7 +195,7 @@ fn find_match<const LAZY: bool>(
     let prev = insert_long(long, hash_bits, pos, word);
     if prev < pos && best.len < LAZY_LIMIT {
         let len = match_len(raw, prev, pos, word, 8);
-        if len >= 8 && len > best.len {
+        if len >= minimum.max(8) && len > best.len {
             return Match { prev, len };
         }
     }
@@ -390,6 +390,18 @@ mod tests {
         }
         let matched = find_match::<false>(&mut table, &mut long, 8, raw, 48, [1, 4, 8], 3);
         assert_eq!((matched.prev, matched.len), (0, 8));
+    }
+
+    #[test]
+    fn lazy_probe_checks_short_bucket_when_long_match_is_below_minimum() {
+        let raw = b"ABCDabcd12345678ABCDabcd00000000ABCDabcd12340000";
+        let mut table = [[0; 2]; 256];
+        let mut long = [0; 256];
+        for pos in [0, 16] {
+            find_match::<false>(&mut table, &mut long, 8, raw, pos, [1, 4, 8], 3);
+        }
+        let matched = find_match::<true>(&mut table, &mut long, 8, raw, 32, [1, 4, 8], 10);
+        assert_eq!((matched.prev, matched.len), (0, 12));
     }
 
     #[test]
