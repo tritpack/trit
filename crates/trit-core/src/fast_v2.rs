@@ -10,7 +10,7 @@ use crate::{
 };
 
 const MIN_MATCH: usize = 3;
-const LAZY_LIMIT: usize = 12;
+const LAZY_LIMIT: usize = 8;
 const HASH_BITS: u32 = 14;
 const POS_BITS: u32 = crate::MAX_CHUNK_LOG2 as u32;
 const POS_MASK: u32 = (1 << POS_BITS) - 1;
@@ -209,7 +209,7 @@ fn find_match<const LAZY: bool>(
             let prev = ((entry ^ tag).wrapping_sub(1)) as usize;
             if prev < pos && (best.len == 0 || best.prev != prev) {
                 let len = match_len(raw, prev, pos, word, threshold);
-                if len > best.len {
+                if len >= threshold && len > best.len {
                     best = Match { prev, len };
                     if len >= LAZY_LIMIT {
                         break;
