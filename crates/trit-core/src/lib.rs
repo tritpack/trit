@@ -6,8 +6,10 @@ mod modeled;
 mod probe;
 
 use std::{
+    collections::VecDeque,
     fs::File,
     io::{self, Read, Seek, Write},
+    sync::mpsc,
 };
 
 use crc32c::crc32c;
@@ -274,70 +276,119 @@ fn compress_lz(
 ) -> io::Result<()> {
     let max_chunk = chunk_size(chunk_log2)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid chunk_log2"))?;
-    let mut workers = Workers::new(threads)?;
     let mut header = [0; HEADER_LEN];
     header[..4].copy_from_slice(MAGIC);
     let (minor, flags) = mode.header();
     header[4..6].copy_from_slice(&[1, minor]);
     header[6..8].copy_from_slice(&flags.to_be_bytes());
     header[8] = chunk_log2;
+    let mut first = LzJob::new(mode);
+    let mut eof = first.read(&mut input, max_chunk)?;
+    let workers = if eof {
+        None
+    } else {
+        Workers::new(threads)?.pool
+    };
     output.write_all(&header)?;
     output.write_all(&crc32c(&header).to_be_bytes())?;
-
-    let mut jobs: Vec<EncodeJob> = Vec::new();
     let mut digest = TrailerDigest::new(Some(mode));
     let mut total_len = 0;
-    let mut eof = false;
-    while !eof {
-        let mut batch = 0;
-        while batch < workers.width() && !eof {
-            if jobs.len() == batch {
-                jobs.push(EncodeJob::default());
-            }
-            let raw = &mut jobs[batch].raw;
-            raw.resize(max_chunk, 0);
-            let len = fill_chunk(&mut input, raw)?;
-            raw.truncate(len);
-            eof = len < max_chunk;
-            if len != 0 {
-                batch += 1;
-            }
-        }
-
-        workers.run(&mut jobs[..batch], |lane, job| {
-            match mode {
-                FastMode::V1 => job.encoded = lane.fast().encode(&job.raw),
-                FastMode::V2 | FastMode::V2Blake3 => {
-                    lane.fast_v2_encoder.encode(&job.raw, &mut job.encoded);
+    let mut write = |job: &LzJob| {
+        let raw_len = job.frame.raw.len();
+        total_len = add_length(total_len, raw_len)?;
+        digest.update(&job.frame.raw);
+        job.frame.write(&mut output)
+    };
+    if let Some(pool) = workers {
+        pool.in_place_scope_fifo(|scope| {
+            let mut pending = VecDeque::new();
+            let submit = |mut job: LzJob| {
+                let (sender, receiver) = mpsc::channel();
+                scope.spawn_fifo(move |_| {
+                    job.encode(mode);
+                    let _ = sender.send(job);
+                });
+                receiver
+            };
+            pending.push_back(submit(first));
+            for _ in 1..pool.current_num_threads() {
+                let mut job = LzJob::new(mode);
+                eof = job.read(&mut input, max_chunk)?;
+                if !job.frame.raw.is_empty() {
+                    pending.push_back(submit(job));
+                }
+                if eof {
+                    break;
                 }
             }
-            job.mode = if job.encoded.len() < job.raw.len() {
-                mode.frame()
-            } else {
-                STORED
-            };
-            job.raw_crc = crc32c(&job.raw);
-        });
-        for job in &jobs[..batch] {
-            let raw_len = job.raw.len();
-            total_len = add_length(total_len, raw_len)?;
-            digest.update(&job.raw);
-            let payload = if job.mode == STORED {
-                &job.raw
-            } else {
-                &job.encoded
-            };
-            let mut frame = [0; 4 + FRAME_FIELDS_LEN];
-            frame[..4].copy_from_slice(&(raw_len as u32).to_be_bytes());
-            frame[4] = job.mode;
-            frame[5..9].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-            frame[9..].copy_from_slice(&job.raw_crc.to_be_bytes());
-            output.write_all(&frame)?;
-            output.write_all(payload)?;
+            while let Some(receiver) = pending.pop_front() {
+                let mut job = receiver.recv().map_err(io::Error::other)?;
+                write(&job)?;
+                if !eof {
+                    eof = job.read(&mut input, max_chunk)?;
+                    if !job.frame.raw.is_empty() {
+                        pending.push_back(submit(job));
+                    }
+                }
+            }
+            Ok::<_, io::Error>(())
+        })?;
+    } else {
+        while !first.frame.raw.is_empty() {
+            first.encode(mode);
+            write(&first)?;
+            if eof {
+                break;
+            }
+            eof = first.read(&mut input, max_chunk)?;
         }
     }
 
     write_trailer(&mut output, total_len, digest)
+}
+
+enum LzEncoder {
+    V1(fast::FastEncoder),
+    V2(fast_v2::Encoder),
+}
+
+struct LzJob {
+    encoder: LzEncoder,
+    frame: EncodeJob,
+}
+
+impl LzJob {
+    fn new(mode: FastMode) -> Self {
+        Self {
+            encoder: match mode {
+                FastMode::V1 => LzEncoder::V1(fast::FastEncoder::default()),
+                FastMode::V2 | FastMode::V2Blake3 => LzEncoder::V2(fast_v2::Encoder::default()),
+            },
+            frame: EncodeJob::default(),
+        }
+    }
+
+    fn read(&mut self, input: &mut impl Read, max_chunk: usize) -> io::Result<bool> {
+        let raw = &mut self.frame.raw;
+        raw.resize(max_chunk, 0);
+        let len = fill_chunk(input, raw)?;
+        raw.truncate(len);
+        Ok(len < max_chunk)
+    }
+
+    fn encode(&mut self, mode: FastMode) {
+        let job = &mut self.frame;
+        match &mut self.encoder {
+            LzEncoder::V1(encoder) => job.encoded = encoder.encode(&job.raw),
+            LzEncoder::V2(encoder) => encoder.encode(&job.raw, &mut job.encoded),
+        }
+        job.mode = if job.encoded.len() < job.raw.len() {
+            mode.frame()
+        } else {
+            STORED
+        };
+        job.raw_crc = crc32c(&job.raw);
+    }
 }
 
 fn compress_inner(
@@ -625,6 +676,23 @@ struct EncodeJob {
     raw_crc: u32,
 }
 
+impl EncodeJob {
+    fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        let payload = if self.mode == STORED {
+            &self.raw
+        } else {
+            &self.encoded
+        };
+        let mut frame = [0; 4 + FRAME_FIELDS_LEN];
+        frame[..4].copy_from_slice(&(self.raw.len() as u32).to_be_bytes());
+        frame[4] = self.mode;
+        frame[5..9].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame[9..].copy_from_slice(&self.raw_crc.to_be_bytes());
+        output.write_all(&frame)?;
+        output.write_all(payload)
+    }
+}
+
 struct DecodeJob {
     mode: u8,
     raw_crc: u32,
@@ -721,18 +789,12 @@ struct Workers {
 struct Lane {
     baseline: Option<modeled::Pipeline<Order1>>,
     ssm: Option<modeled::Pipeline<TernarySsm>>,
-    fast: Option<fast::FastEncoder>,
-    fast_v2_encoder: fast_v2::Encoder,
     fast_v2_decoder: fast_v2::Decoder,
     fast_ssm: Option<modeled::FastPipeline<TernarySsm>>,
     probabilities: Vec<u16>,
 }
 
 impl Lane {
-    fn fast(&mut self) -> &mut fast::FastEncoder {
-        self.fast.get_or_insert_with(fast::FastEncoder::default)
-    }
-
     fn encode(
         &mut self,
         raw: &[u8],
