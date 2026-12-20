@@ -311,7 +311,7 @@ fn compress_lz(
                 receiver
             };
             pending.push_back(submit(first));
-            for _ in 0..pool.current_num_threads() {
+            for _ in 1..pool.current_num_threads() {
                 let mut job = LzJob::new(mode);
                 eof = job.read(&mut input, max_chunk)?;
                 if !job.frame.raw.is_empty() {

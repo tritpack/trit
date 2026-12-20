@@ -1,3 +1,8 @@
+use std::{
+    cell::Cell,
+    io::{self, Read, Write},
+};
+
 use crc32c::crc32c;
 use sha2::{Digest, Sha256};
 use trit_core::{
@@ -174,6 +179,46 @@ fn v17_rejects_mismatched_flag_and_v16_chunk_mode() {
         let error = decompress_with_threads(invalid.as_slice(), Vec::new(), 1).unwrap_err();
         assert_eq!(error.to_string(), message);
     }
+}
+
+#[test]
+fn v17_writes_the_first_frame_before_reading_past_the_worker_window() {
+    struct Input<'a> {
+        raw: &'a [u8],
+        written: &'a Cell<usize>,
+    }
+
+    impl Read for Input<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.raw.is_empty() && self.written.get() <= HEADER {
+                return Err(io::Error::other(
+                    "read beyond four chunks before writing a frame",
+                ));
+            }
+            self.raw.read(buf)
+        }
+    }
+
+    struct Output<'a>(&'a Cell<usize>);
+
+    impl Write for Output<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.set(self.0.get() + buf.len());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let written = Cell::new(0);
+    let raw = vec![b'x'; 4 * 4096];
+    let input = Input {
+        raw: &raw,
+        written: &written,
+    };
+    compress_default_with_threads(input, Output(&written), 12, 4).unwrap();
 }
 
 #[test]
