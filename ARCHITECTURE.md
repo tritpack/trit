@@ -6,9 +6,19 @@ trit splits input into independent chunks so work parallelizes across cores
 with identical archives at every thread count. two codec tiers cover everyday
 speed and archival density.
 
-### fast everyday mode (v1.3, default)
+### fast everyday mode (v1.6, default)
 
-default compression uses 1 mib chunks (`chunk_log2 = 20`) and format 1.3
+default compression uses 1 mib chunks (`chunk_log2 = 20`) and format 1.6
+(chunk mode 6). the lz77 parser uses a two-entry 4-byte hash bucket and a
+separate 8-byte match probe, three repeat offsets, 3-byte minimum matches, and
+bounded lazy lookahead. it sends
+literals and the three sequence code streams through independent 10-bit
+four-way byte rans coders. extra bits are packed separately. the writer
+chooses a stored chunk when the compressed payload is not smaller.
+
+### legacy fast mode (v1.3)
+
+the legacy fast api uses 1 mib chunks (`chunk_log2 = 20`) and format 1.3
 (chunk mode 3). each chunk is parsed with byte-level lz77 using a 6-byte hash
 probe, minimum match length 4, and lazy matching into five streams: literals,
 literal-length codes, match-length codes, offset codes, and an extra-bits

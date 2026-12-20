@@ -1,0 +1,428 @@
+//! byte lz77 with repeat offsets and 10-bit rans streams
+
+use std::io;
+
+use trit_rans::fast_rans::{decode_bytes, encode_bytes};
+
+use crate::{
+    fast::{BitReader, BitWriter, encode_length, match_tail},
+    invalid,
+};
+
+const MIN_MATCH: usize = 3;
+const LAZY_LIMIT: usize = 8;
+const HASH_BITS: u32 = 14;
+const POS_BITS: u32 = crate::MAX_CHUNK_LOG2 as u32;
+const POS_MASK: u32 = (1 << POS_BITS) - 1;
+const HEADER_LEN: usize = 7 * size_of::<u32>();
+
+#[derive(Default)]
+pub(crate) struct Encoder {
+    table: Vec<[u32; 2]>,
+    long: Vec<u32>,
+    literals: Vec<u8>,
+    ll_codes: Vec<u8>,
+    ml_codes: Vec<u8>,
+    of_codes: Vec<u8>,
+    extra: Vec<u8>,
+    entropy_scratch: Vec<u8>,
+}
+
+impl Encoder {
+    pub(crate) fn encode(&mut self, raw: &[u8], output: &mut Vec<u8>) {
+        self.parse(raw);
+        output.clear();
+        output.resize(HEADER_LEN, 0);
+        put_word(output, 0, self.ll_codes.len());
+        put_word(output, 1, self.literals.len());
+        for (i, stream) in [
+            &self.literals,
+            &self.ll_codes,
+            &self.ml_codes,
+            &self.of_codes,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let start = output.len();
+            encode_bytes(stream, output, &mut self.entropy_scratch);
+            let len = output.len() - start;
+            put_word(output, i + 2, len);
+        }
+        put_word(output, 6, self.extra.len());
+        output.extend_from_slice(&self.extra);
+    }
+
+    fn parse(&mut self, raw: &[u8]) {
+        let hash_bits = raw.len().max(256).ilog2().min(HASH_BITS);
+        self.table.clear();
+        self.table.resize(1 << hash_bits, [0; 2]);
+        self.long.clear();
+        self.long.resize(1 << hash_bits, 0);
+        self.literals.clear();
+        self.ll_codes.clear();
+        self.ml_codes.clear();
+        self.of_codes.clear();
+        self.extra.clear();
+        let mut bits = BitWriter::new(&mut self.extra);
+        let (mut anchor, mut pos, mut no_match) = (0, 0, 0);
+        let mut reps = [1, 4, 8];
+        let scan_end = raw.len().saturating_sub(7);
+        while pos < scan_end {
+            let matched = find_match::<false>(
+                &mut self.table,
+                &mut self.long,
+                hash_bits,
+                raw,
+                pos,
+                reps,
+                MIN_MATCH,
+            );
+            if matched.len == 0 {
+                no_match += 1;
+                pos += 1 + (no_match >> 6).min(15);
+                continue;
+            }
+            let mut matched = matched;
+            let match_start = pos;
+            if matched.len < LAZY_LIMIT && pos + 1 < scan_end {
+                let next = find_match::<true>(
+                    &mut self.table,
+                    &mut self.long,
+                    hash_bits,
+                    raw,
+                    pos + 1,
+                    reps,
+                    matched.len + 2,
+                );
+                if next.len > matched.len + 1 {
+                    pos += 1;
+                    matched = next;
+                }
+            }
+            let offset = pos - matched.prev;
+            while pos > anchor && pos > offset && raw[pos - offset - 1] == raw[pos - 1] {
+                pos -= 1;
+                matched.len += 1;
+            }
+            self.literals.extend_from_slice(&raw[anchor..pos]);
+            self.ll_codes
+                .push(encode_length(pos - anchor, 16, &mut bits));
+            self.ml_codes
+                .push(encode_length(matched.len - MIN_MATCH, 32, &mut bits));
+            let code = if offset == reps[0] {
+                0
+            } else if offset == reps[1] {
+                reps = [offset, reps[0], reps[2]];
+                1
+            } else if offset == reps[2] {
+                reps = [offset, reps[0], reps[1]];
+                2
+            } else {
+                let b = offset.ilog2();
+                bits.put(offset - (1 << b), b);
+                reps = [offset, reps[0], reps[1]];
+                b as u8 + 3
+            };
+            self.of_codes.push(code);
+            pos += matched.len;
+            let first = match_start + 2;
+            let last = pos - 1;
+            for index in [first, last] {
+                if index <= last && index < scan_end {
+                    let word = u64::from_le_bytes(*raw[index..].first_chunk::<8>().unwrap());
+                    insert(&mut self.table, hash_bits, index, word as u32);
+                    insert_long(&mut self.long, hash_bits, index, word);
+                    if index == last || matched.len < 8 {
+                        break;
+                    }
+                }
+            }
+            anchor = pos;
+            no_match = 0;
+        }
+        bits.finish();
+        self.literals.extend_from_slice(&raw[anchor..]);
+    }
+}
+
+fn put_word(output: &mut [u8], index: usize, value: usize) {
+    output[index * 4..index * 4 + 4].copy_from_slice(&(value as u32).to_be_bytes());
+}
+
+#[derive(Clone, Copy, Default)]
+struct Match {
+    prev: usize,
+    len: usize,
+}
+
+#[inline]
+fn insert(table: &mut [[u32; 2]], hash_bits: u32, pos: usize, word: u32) -> ([u32; 2], u32) {
+    let hash = word.wrapping_mul(0x9e37_79b1);
+    let tag = hash << HASH_BITS & !POS_MASK;
+    let bucket = &mut table[(hash >> (32 - hash_bits)) as usize];
+    let old = *bucket;
+    *bucket = [tag | (pos as u32 + 1), old[0]];
+    (old, tag)
+}
+
+#[inline]
+fn find_match<const LAZY: bool>(
+    table: &mut [[u32; 2]],
+    long: &mut [u32],
+    hash_bits: u32,
+    raw: &[u8],
+    pos: usize,
+    reps: [usize; 3],
+    minimum: usize,
+) -> Match {
+    let word = u64::from_le_bytes(*raw[pos..].first_chunk::<8>().unwrap());
+    let mut best = Match::default();
+    if !LAZY {
+        for offset in [reps[0], reps[1]] {
+            if let Some(prev) = pos.checked_sub(offset) {
+                let len = match_len(raw, prev, pos, word, MIN_MATCH);
+                if len > best.len {
+                    best = Match { prev, len };
+                    if len >= LAZY_LIMIT {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let (entries, tag) = insert(table, hash_bits, pos, word as u32);
+    let prev = insert_long(long, hash_bits, pos, word);
+    if prev < pos && best.len < LAZY_LIMIT {
+        let len = match_len(raw, prev, pos, word, 8);
+        if len >= minimum.max(8) && len > best.len {
+            return Match { prev, len };
+        }
+    }
+    if best.len < LAZY_LIMIT {
+        let threshold = if best.len == 0 {
+            minimum.max(4)
+        } else {
+            best.len + 2
+        };
+        for entry in entries {
+            let prev = ((entry ^ tag).wrapping_sub(1)) as usize;
+            if prev < pos && (best.len == 0 || best.prev != prev) {
+                let len = match_len(raw, prev, pos, word, threshold);
+                if len >= threshold && len > best.len {
+                    best = Match { prev, len };
+                    if len >= LAZY_LIMIT {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+#[inline]
+fn insert_long(table: &mut [u32], hash_bits: u32, pos: usize, word: u64) -> usize {
+    let hash = (word.wrapping_mul(0x9e37_79b1_85eb_ca87) >> 32) as u32;
+    let tag = hash << HASH_BITS & !POS_MASK;
+    let entry = std::mem::replace(
+        &mut table[(hash >> (32 - hash_bits)) as usize],
+        tag | (pos as u32 + 1),
+    );
+    (entry ^ tag).wrapping_sub(1) as usize
+}
+
+#[inline]
+fn match_len(raw: &[u8], prev: usize, pos: usize, word: u64, min: usize) -> usize {
+    let diff = word ^ u64::from_le_bytes(*raw[prev..].first_chunk::<8>().unwrap());
+    if diff & 0x00ff_ffff != 0 {
+        0
+    } else if diff == 0 {
+        8 + match_tail(raw, prev + 8, pos + 8)
+    } else {
+        let len = (diff.trailing_zeros() >> 3) as usize;
+        if len >= min { len } else { 0 }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Decoder {
+    literals: Vec<u8>,
+    ll_codes: Vec<u8>,
+    ml_codes: Vec<u8>,
+    of_codes: Vec<u8>,
+}
+
+impl Decoder {
+    pub(crate) fn decode(&mut self, payload: &[u8], raw: &mut [u8]) -> io::Result<()> {
+        let (header, mut payload) = payload
+            .split_first_chunk::<HEADER_LEN>()
+            .ok_or_else(|| invalid("truncated fast chunk header"))?;
+        let words = header.as_chunks::<4>().0;
+        let [
+            num_sequences,
+            literals_len,
+            lit_len,
+            ll_len,
+            ml_len,
+            of_len,
+            extra_len,
+        ] = std::array::from_fn(|i| u32::from_be_bytes(words[i]) as usize);
+        if literals_len > raw.len() || num_sequences > (raw.len() - literals_len) / MIN_MATCH {
+            return Err(invalid("invalid fast chunk sequence or literal count"));
+        }
+        let mut streams = [&[][..]; 5];
+        for (stream, len) in streams
+            .iter_mut()
+            .zip([lit_len, ll_len, ml_len, of_len, extra_len])
+        {
+            (*stream, payload) = payload
+                .split_at_checked(len)
+                .ok_or_else(|| invalid("invalid fast chunk stream lengths"))?;
+        }
+        if !payload.is_empty() {
+            return Err(invalid("invalid fast chunk stream lengths"));
+        }
+        let [lit, ll, ml, of, extra] = streams;
+        for (stream, len, buffer) in [
+            (lit, literals_len, &mut self.literals),
+            (ll, num_sequences, &mut self.ll_codes),
+            (ml, num_sequences, &mut self.ml_codes),
+            (of, num_sequences, &mut self.of_codes),
+        ] {
+            decode_bytes(stream, len, buffer).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid fast v2 chunk entropy stream: {error}"),
+                )
+            })?;
+        }
+        let mut bits = BitReader::new(extra);
+        let mut literals = self.literals.as_slice();
+        let (mut dst, mut reps) = (0, [1, 4, 8]);
+        for ((&ll, &ml), &of) in self.ll_codes.iter().zip(&self.ml_codes).zip(&self.of_codes) {
+            let lit_len = bits.length(ll, 16)?;
+            let match_len = bits.length(ml, 32)? + MIN_MATCH;
+            let offset = match of {
+                0 => reps[0],
+                1 => {
+                    reps.swap(0, 1);
+                    reps[0]
+                }
+                _ => {
+                    let offset = if of == 2 {
+                        reps[2]
+                    } else {
+                        bits.value(u32::from(of - 3))?
+                    };
+                    reps = [offset, reps[0], reps[1]];
+                    offset
+                }
+            };
+            let end = dst + lit_len;
+            if end + match_len > raw.len() {
+                return Err(invalid("invalid fast chunk match length"));
+            }
+            let src = end
+                .checked_sub(offset)
+                .ok_or_else(|| invalid("invalid fast chunk match offset"))?;
+            if lit_len != 0 {
+                let (prefix, rest) = literals
+                    .split_at_checked(lit_len)
+                    .ok_or_else(|| invalid("invalid fast chunk literal length"))?;
+                if lit_len <= 8
+                    && dst + 8 <= raw.len()
+                    && let Some(word) = literals.first_chunk::<8>()
+                {
+                    raw[dst..dst + 8].copy_from_slice(word);
+                } else {
+                    raw[dst..end].copy_from_slice(prefix);
+                }
+                literals = rest;
+            }
+            copy_match(raw, src, end, match_len, offset);
+            dst = end + match_len;
+        }
+        if literals.len() != raw.len() - dst {
+            return Err(invalid("invalid fast chunk trailing literals"));
+        }
+        if !bits.is_finished() {
+            return Err(invalid("unused fast chunk extra bits"));
+        }
+        raw[dst..].copy_from_slice(literals);
+        Ok(())
+    }
+}
+
+fn copy_match(raw: &mut [u8], src: usize, dst: usize, len: usize, offset: usize) {
+    if offset >= 8 && len <= 16 && dst + len.div_ceil(8) * 8 <= raw.len() {
+        raw.copy_within(src..src + 8, dst);
+        if len > 8 {
+            raw.copy_within(src + 8..src + 16, dst + 8);
+        }
+    } else if offset >= len {
+        raw.copy_within(src..src + len, dst);
+    } else if offset == 1 {
+        let byte = raw[src];
+        raw[dst..dst + len].fill(byte);
+    } else {
+        raw.copy_within(src..dst, dst);
+        let mut copied = offset;
+        while copied < len {
+            let step = copied.min(len - copied);
+            raw.copy_within(dst..dst + step, dst + copied);
+            copied += step;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_probe_finds_a_match_evicted_from_the_short_bucket() {
+        let raw = b"ABCDabcd01234567ABCDwxyzabcdefghABCD000011112222ABCDabcd76543210";
+        let mut table = [[0; 2]; 256];
+        let mut long = [0; 256];
+        for pos in [0, 16, 32] {
+            find_match::<false>(&mut table, &mut long, 8, raw, pos, [1, 4, 8], 3);
+        }
+        let matched = find_match::<false>(&mut table, &mut long, 8, raw, 48, [1, 4, 8], 3);
+        assert_eq!((matched.prev, matched.len), (0, 8));
+    }
+
+    #[test]
+    fn lazy_probe_checks_short_bucket_when_long_match_is_below_minimum() {
+        let raw = b"ABCDabcd12345678ABCDabcd00000000ABCDabcd12340000";
+        let mut table = [[0; 2]; 256];
+        let mut long = [0; 256];
+        for pos in [0, 16] {
+            find_match::<false>(&mut table, &mut long, 8, raw, pos, [1, 4, 8], 3);
+        }
+        let matched = find_match::<true>(&mut table, &mut long, 8, raw, 32, [1, 4, 8], 10);
+        assert_eq!((matched.prev, matched.len), (0, 12));
+    }
+
+    #[test]
+    fn repeat_codes_move_the_selected_offset_to_the_front() {
+        let mut payload = [6u32, 8, 9, 7, 2, 7, 1]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect::<Vec<_>>();
+        payload.extend_from_slice(b"\x01abcdefgh");
+        payload.extend_from_slice(&[1, 8, 0, 0, 0, 0, 0]);
+        payload.extend_from_slice(&[0, 0]);
+        payload.extend_from_slice(&[1, 2, 2, 1, 0, 6, 0]);
+        payload.push(1);
+
+        let mut decoder = Decoder::default();
+        let mut raw = [0; 26];
+        decoder.decode(&payload, &mut raw).unwrap();
+        assert_eq!(&raw, b"abcdefghabchabghabchhabgha");
+
+        *payload.last_mut().unwrap() |= 0x80;
+        let error = decoder.decode(&payload, &mut raw).unwrap_err();
+        assert_eq!(error.to_string(), "unused fast chunk extra bits");
+    }
+}

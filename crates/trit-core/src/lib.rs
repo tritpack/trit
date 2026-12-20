@@ -1,6 +1,7 @@
 //! Streaming reader and writer for .trit v1 archives.
 
 mod fast;
+mod fast_v2;
 mod modeled;
 mod probe;
 
@@ -35,6 +36,8 @@ const BATCH_SSM_FLAG: u16 = 8;
 const SSM_MODEL_ID: u8 = 1;
 const FAST_MINOR: u8 = 3;
 const FAST_FLAG: u16 = 2;
+const FAST_V2_MINOR: u8 = 6;
+const FAST_V2_FLAG: u16 = 16;
 const HEADER_LEN: usize = 42;
 const FRAME_FIELDS_LEN: usize = 9;
 const STORED: u8 = 0;
@@ -43,6 +46,7 @@ const SSM_MODELED: u8 = 2;
 const FAST_LZ_RANS: u8 = 3;
 const FAST_SSM_MODELED: u8 = 4;
 const BATCH_SSM_MODELED: u8 = 5;
+const FAST_V2_LZ_RANS: u8 = 6;
 const END: u8 = 0xff;
 
 #[derive(Clone, Copy)]
@@ -155,18 +159,62 @@ pub fn compress_fast(input: impl Read, output: impl Write) -> io::Result<()> {
 /// `threads == 0` uses one thread per available core. The archive is
 /// byte-identical for every thread count.
 pub fn compress_fast_with_threads(
+    input: impl Read,
+    output: impl Write,
+    chunk_log2: u8,
+    threads: usize,
+) -> io::Result<()> {
+    compress_lz(input, output, chunk_log2, threads, FastMode::V1)
+}
+
+/// writes a deterministic v1.6 archive in independent chunks.
+pub fn compress_default(input: impl Read, output: impl Write) -> io::Result<()> {
+    compress_default_with_threads(input, output, DEFAULT_FAST_CHUNK_LOG2, 0)
+}
+
+/// like [compress_default], with up to `threads` chunks of `2^chunk_log2` bytes.
+///
+/// `threads == 0` uses one thread per available core. the archive is
+/// byte-identical for every thread count.
+pub fn compress_default_with_threads(
+    input: impl Read,
+    output: impl Write,
+    chunk_log2: u8,
+    threads: usize,
+) -> io::Result<()> {
+    compress_lz(input, output, chunk_log2, threads, FastMode::V2)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastMode {
+    V1,
+    V2,
+}
+
+impl FastMode {
+    fn header(self) -> (u8, u16) {
+        match self {
+            Self::V1 => (FAST_MINOR, FAST_FLAG),
+            Self::V2 => (FAST_V2_MINOR, FAST_V2_FLAG),
+        }
+    }
+}
+
+fn compress_lz(
     mut input: impl Read,
     mut output: impl Write,
     chunk_log2: u8,
     threads: usize,
+    mode: FastMode,
 ) -> io::Result<()> {
     let max_chunk = chunk_size(chunk_log2)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid chunk_log2"))?;
     let mut workers = Workers::new(threads)?;
     let mut header = [0; HEADER_LEN];
     header[..4].copy_from_slice(MAGIC);
-    header[4..6].copy_from_slice(&[1, FAST_MINOR]);
-    header[6..8].copy_from_slice(&FAST_FLAG.to_be_bytes());
+    let (minor, flags) = mode.header();
+    header[4..6].copy_from_slice(&[1, minor]);
+    header[6..8].copy_from_slice(&flags.to_be_bytes());
     header[8] = chunk_log2;
     output.write_all(&header)?;
     output.write_all(&crc32c(&header).to_be_bytes())?;
@@ -192,11 +240,20 @@ pub fn compress_fast_with_threads(
         }
 
         workers.run(&mut jobs[..batch], |lane, job| {
-            let encoded = lane.fast().encode(&job.raw);
-            (job.mode, job.encoded) = if encoded.len() < job.raw.len() {
-                (FAST_LZ_RANS, encoded)
+            let frame = match mode {
+                FastMode::V1 => {
+                    job.encoded = lane.fast().encode(&job.raw);
+                    FAST_LZ_RANS
+                }
+                FastMode::V2 => {
+                    lane.fast_v2_encoder.encode(&job.raw, &mut job.encoded);
+                    FAST_V2_LZ_RANS
+                }
+            };
+            job.mode = if job.encoded.len() < job.raw.len() {
+                frame
             } else {
-                (STORED, Vec::new())
+                STORED
             };
             job.raw_crc = crc32c(&job.raw);
         });
@@ -453,12 +510,13 @@ fn decompress_inner(
         }
 
         workers.run(&mut jobs[..batch], |lane, job| {
-            job.result = match job.mode {
+            let decoded = match job.mode {
                 MODELED => lane.baseline().decode(&job.payload, &mut job.chunk),
                 SSM_MODELED => lane
                     .ssm(matching_weights.unwrap())
                     .decode(&job.payload, &mut job.chunk),
                 FAST_LZ_RANS => fast::decode(&job.payload, &mut job.chunk),
+                FAST_V2_LZ_RANS => lane.fast_v2_decoder.decode(&job.payload, &mut job.chunk),
                 FAST_SSM_MODELED => {
                     let (baseline, fast_ssm) = lane.fast_ssm(matching_weights.unwrap());
                     fast_ssm.decode(baseline, &job.payload, &mut job.chunk)
@@ -474,13 +532,17 @@ fn decompress_inner(
                 }
                 _ => Ok(()),
             };
+            job.result = decoded.and_then(|()| {
+                if crc32c(&job.chunk) == job.raw_crc {
+                    Ok(())
+                } else {
+                    Err(invalid("chunk CRC32C mismatch"))
+                }
+            });
         });
 
         for job in &mut jobs[..batch] {
             std::mem::replace(&mut job.result, Ok(()))?;
-            if crc32c(&job.chunk) != job.raw_crc {
-                return Err(invalid("chunk CRC32C mismatch"));
-            }
             total_len = add_length(total_len, job.chunk.len())?;
             sha.update(&job.chunk);
             output.write_all(&job.chunk)?;
@@ -550,7 +612,8 @@ fn read_frame(
     let fields = read_array::<FRAME_FIELDS_LEN>(input)?;
     match fields[0] {
         STORED | MODELED => {}
-        FAST_LZ_RANS if header.is_fast => {}
+        FAST_LZ_RANS if header.fast == Some(FastMode::V1) => {}
+        FAST_V2_LZ_RANS if header.fast == Some(FastMode::V2) => {}
         SSM_MODELED | FAST_SSM_MODELED | BATCH_SSM_MODELED => {
             let Some((_, hash)) = header.ssm.filter(|(mode, _)| mode.frame() == fields[0]) else {
                 return Err(invalid(match fields[0] {
@@ -604,6 +667,8 @@ struct Lane {
     baseline: Option<modeled::Pipeline<Order1>>,
     ssm: Option<modeled::Pipeline<TernarySsm>>,
     fast: Option<fast::FastEncoder>,
+    fast_v2_encoder: fast_v2::Encoder,
+    fast_v2_decoder: fast_v2::Decoder,
     fast_ssm: Option<modeled::FastPipeline<TernarySsm>>,
     probabilities: Vec<u16>,
 }
@@ -749,7 +814,7 @@ fn fill_chunk(input: &mut impl Read, chunk: &mut [u8]) -> io::Result<usize> {
 
 struct Header {
     max_chunk: usize,
-    is_fast: bool,
+    fast: Option<FastMode>,
     ssm: Option<(SsmMode, [u8; 32])>,
 }
 
@@ -762,11 +827,15 @@ fn read_header(input: &mut impl Read) -> io::Result<Header> {
     if &header[..4] != MAGIC {
         return Err(invalid("invalid .trit magic"));
     }
-    if header[4] != 1 || header[5] > BATCH_SSM_MINOR {
+    if header[4] != 1 || header[5] > FAST_V2_MINOR {
         return Err(invalid("unsupported .trit version"));
     }
     let flags = u16::from_be_bytes(header[6..8].try_into().unwrap());
-    let is_fast = header[5] == FAST_MINOR;
+    let fast = match header[5] {
+        FAST_MINOR => Some(FastMode::V1),
+        FAST_V2_MINOR => Some(FastMode::V2),
+        _ => None,
+    };
     let mode = match header[5] {
         SSM_MINOR => Some(SsmMode::Full),
         FAST_SSM_MINOR => Some(SsmMode::Fast),
@@ -790,11 +859,15 @@ fn read_header(input: &mut impl Read) -> io::Result<Header> {
         }
         Some((mode, hash))
     } else {
-        if is_fast && flags != FAST_FLAG {
-            return Err(invalid("unsupported header flags for .trit version 1.3"));
-        }
-        if !is_fast && flags != 0 {
-            return Err(invalid("unsupported header flags"));
+        match fast {
+            Some(mode) if flags != mode.header().1 => {
+                return Err(invalid(match mode {
+                    FastMode::V1 => "unsupported header flags for .trit version 1.3",
+                    FastMode::V2 => "unsupported header flags for .trit version 1.6",
+                }));
+            }
+            None if flags != 0 => return Err(invalid("unsupported header flags")),
+            _ => {}
         }
         if header[9..] != [0; 33] {
             return Err(invalid("unsupported model ID or weights hash"));
@@ -804,7 +877,7 @@ fn read_header(input: &mut impl Read) -> io::Result<Header> {
     let max_chunk = chunk_size(header[8]).ok_or_else(|| invalid("invalid chunk_log2"))?;
     Ok(Header {
         max_chunk,
-        is_fast,
+        fast,
         ssm,
     })
 }

@@ -199,7 +199,7 @@ fn transfer(
             trit_core::DEFAULT_CHUNK_LOG2,
             threads,
         )?,
-        (true, false, None) => trit_core::compress_fast_with_threads(
+        (true, false, None) => trit_core::compress_default_with_threads(
             &mut input,
             &mut output,
             trit_core::DEFAULT_FAST_CHUNK_LOG2,

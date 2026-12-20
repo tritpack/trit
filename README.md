@@ -5,7 +5,7 @@ default for speed and low memory, and `--best` for tiny-footprint archival
 compression backed by a bundled ternary state space model. the model ships
 inside the binary and needs no download.
 
-- default (`trit`): byte-level lz77 with four-way interleaved static byte rans,
+- default (`trit`): byte-level lz77 with repeat offsets and four-way 10-bit byte rans,
   1 mib chunks, all cores by default, around 5 mib peak rss.
 - archival (`trit --best`): four-stream batched ternary ssm with an adaptive
   probability map, 4 mib chunks, one thread by default, 24 kib bundled model,
