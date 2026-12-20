@@ -11,11 +11,12 @@ trit-ssm.workspace = true
 trit-lz.workspace = true
 crc32c = "0.6"
 rayon = "1.11"
-sha2 = "0.10"
+ring = { version = "0.17", default-features = false }
 tempfile = "3"
 
 [dev-dependencies]
 proptest = "1"
+sha2 = "0.10"
 
 [lints]
 workspace = true

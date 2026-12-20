@@ -12,7 +12,7 @@ use std::{
 
 use crc32c::crc32c;
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
+use ring::digest::{Context, SHA256};
 use trit_ssm::{BASELINE_MODEL_ID, BatchedSsmWeights, Order1, TernarySsm};
 
 pub use trit_ssm::tssm::Tssm as SsmWeights;
@@ -220,7 +220,7 @@ fn compress_lz(
     output.write_all(&crc32c(&header).to_be_bytes())?;
 
     let mut jobs: Vec<EncodeJob> = Vec::new();
-    let mut sha = Sha256::new();
+    let mut sha = Context::new(&SHA256);
     let mut total_len = 0;
     let mut eof = false;
     while !eof {
@@ -279,7 +279,7 @@ fn compress_lz(
     let mut trailer = [0; 41];
     trailer[0] = END;
     trailer[1..9].copy_from_slice(&total_len.to_be_bytes());
-    trailer[9..].copy_from_slice(&sha.finalize());
+    trailer[9..].copy_from_slice(sha.finish().as_ref());
     output.write_all(&trailer)
 }
 
@@ -304,7 +304,7 @@ fn compress_inner(
     let mut pending = None;
 
     let mut jobs: Vec<EncodeJob> = Vec::new();
-    let mut sha = Sha256::new();
+    let mut sha = Context::new(&SHA256);
     let mut total_len = 0;
     loop {
         let mut batch = 0;
@@ -380,7 +380,7 @@ fn compress_inner(
     let mut trailer = [0; 41];
     trailer[0] = END;
     trailer[1..9].copy_from_slice(&total_len.to_be_bytes());
-    trailer[9..].copy_from_slice(&sha.finalize());
+    trailer[9..].copy_from_slice(sha.finish().as_ref());
     output.write_all(&trailer)
 }
 
@@ -485,7 +485,7 @@ fn decompress_inner(
         .filter(|_| !independent_batch && matches!(header.ssm, Some((SsmMode::Batch, _))))
         .map(|weights| BatchedSsmWeights::new(weights.clone()));
     let mut jobs: Vec<DecodeJob> = Vec::new();
-    let mut sha = Sha256::new();
+    let mut sha = Context::new(&SHA256);
     let mut total_len = 0;
 
     loop {
@@ -890,13 +890,13 @@ fn ssm_header_error(message: &str, hash: &[u8; 32]) -> io::Error {
     )
 }
 
-fn verify_trailer(input: &mut impl Read, total_len: u64, sha: Sha256) -> io::Result<()> {
+fn verify_trailer(input: &mut impl Read, total_len: u64, sha: Context) -> io::Result<()> {
     let expected_len = u64::from_be_bytes(read_array(input)?);
     let expected_hash = read_array::<32>(input)?;
     if total_len != expected_len {
         return Err(invalid("trailer uncompressed length mismatch"));
     }
-    if sha.finalize()[..] != expected_hash {
+    if sha.finish().as_ref() != expected_hash {
         return Err(invalid("trailer SHA-256 mismatch"));
     }
     if fill_chunk(input, &mut [0])? != 0 {

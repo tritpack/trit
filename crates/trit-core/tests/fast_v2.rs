@@ -1,4 +1,5 @@
 use crc32c::crc32c;
+use sha2::{Digest, Sha256};
 use trit_core::{
     compress, compress_default, compress_default_with_threads, compress_fast,
     decompress_with_threads,
@@ -6,6 +7,10 @@ use trit_core::{
 
 const HEADER: usize = 46;
 const FRAME: usize = 13;
+
+#[path = "../../../tests/fixtures/mod.rs"]
+#[allow(dead_code)]
+mod fixtures;
 
 fn encode(raw: &[u8], threads: usize) -> Vec<u8> {
     let mut archive = Vec::new();
@@ -47,6 +52,24 @@ fn default_empty_and_stored_archives_keep_the_v16_header() {
         let mut decoded = Vec::new();
         decompress_with_threads(archive.as_slice(), &mut decoded, 1).unwrap();
         assert_eq!(raw, decoded);
+    }
+}
+
+#[test]
+fn default_trailer_hashes_the_uncompressed_stream_in_order() {
+    let mut raw = fixtures::seeded_bytes(4096);
+    raw.extend([b'x'; 4096]);
+    raw.extend(b"partial final chunk");
+    let mut archive = encode(&raw, 3);
+    assert_eq!(archive[HEADER + 4], 0);
+    assert_eq!(archive[HEADER + FRAME + 4096 + 4], 6);
+    assert!(archive.ends_with(&Sha256::digest(&raw)));
+
+    *archive.last_mut().unwrap() ^= 1;
+    for threads in [1, 3] {
+        let error =
+            decompress_with_threads(archive.as_slice(), std::io::sink(), threads).unwrap_err();
+        assert_eq!(error.to_string(), "trailer SHA-256 mismatch");
     }
 }
 
