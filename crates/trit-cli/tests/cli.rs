@@ -152,7 +152,7 @@ fn default_and_baseline_write_their_respective_versions() {
     let source = dir.path().join("source");
     let raw = b"trit: old and new archives both decode.\n".repeat(8);
     fs::write(&source, &raw).unwrap();
-    for (flags, minor) in [(&[][..], 6), (&["--baseline"][..], 1)] {
+    for (flags, minor) in [(&[][..], 7), (&["--baseline"][..], 1)] {
         let archive = dir.path().join(format!("{minor}.trit"));
         let output = dir.path().join(format!("{minor}.restored"));
         cargo_bin_cmd!("trit")

@@ -6,15 +6,18 @@ trit splits input into independent chunks so work parallelizes across cores
 with identical archives at every thread count. two codec tiers cover everyday
 speed and archival density.
 
-### fast everyday mode (v1.6, default)
+### fast everyday mode (v1.7, default)
 
-default compression uses 1 mib chunks (`chunk_log2 = 20`) and format 1.6
-(chunk mode 6). the lz77 parser uses a two-entry 4-byte hash bucket and a
+default compression uses 1 mib chunks (`chunk_log2 = 20`) and format 1.7
+(chunk mode 7). the lz77 parser uses a two-entry 4-byte hash bucket and a
 separate 8-byte match probe, three repeat offsets, 3-byte minimum matches, and
 bounded lazy lookahead. it sends
 literals and the three sequence code streams through independent 10-bit
 four-way byte rans coders. extra bits are packed separately. the writer
 chooses a stored chunk when the compressed payload is not smaller.
+
+format 1.7 uses a streaming blake3 digest of the raw bytes in chunk order.
+format 1.6 uses the same lz77 payload under chunk mode 6 and a sha-256 trailer.
 
 ### legacy fast mode (v1.3)
 
@@ -107,13 +110,13 @@ initialization and encoding for that chunk and still chooses between baseline
 and stored. stored chunks can still be larger than the original after archive
 framing. the decoder only runs the model selected by each chunk.
 
-readers accept format major 1, minor 0 through 5 (including legacy 1.2 and 1.4
-archives). the fast writer always emits format 1.3. the baseline writer emits
-format 1.1. `--weights` emits 1.2 and `--best` emits 1.5 only when at least one
+readers accept format major 1, minor 0 through 7 (including legacy 1.2 and 1.4
+archives). the baseline writer emits format 1.1.
+`--weights` emits 1.2 and `--best` emits 1.5 only when at least one
 chunk selects an ssm mode; otherwise both emit the same 1.1 archive as
 `--baseline`. ssm headers record the model id and sha256 digest of the exact
 weights file, not the weights themselves. headers and chunks carry crc32c
-checksums, and the trailer records the original length and sha256 digest.
+checksums, and the trailer records the original length and stream digest.
 workers own separate model state, and chunks are written in input order
 regardless of thread count. see the [archive format](FORMAT.md) for framing
 details.

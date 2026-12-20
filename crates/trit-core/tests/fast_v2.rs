@@ -1,8 +1,8 @@
 use crc32c::crc32c;
 use sha2::{Digest, Sha256};
 use trit_core::{
-    compress, compress_default, compress_default_with_threads, compress_fast,
-    decompress_with_threads,
+    DEFAULT_FAST_CHUNK_LOG2, compress, compress_default, compress_default_with_threads,
+    compress_fast, compress_fast_v2_with_threads, decompress_with_threads,
 };
 
 const HEADER: usize = 46;
@@ -14,7 +14,7 @@ mod fixtures;
 
 fn encode(raw: &[u8], threads: usize) -> Vec<u8> {
     let mut archive = Vec::new();
-    compress_default_with_threads(raw, &mut archive, 12, threads).unwrap();
+    compress_fast_v2_with_threads(raw, &mut archive, 12, threads).unwrap();
     archive
 }
 
@@ -24,7 +24,7 @@ fn fix_header_crc(archive: &mut [u8]) {
 }
 
 #[test]
-fn default_round_trips_across_threads() {
+fn v16_round_trips_across_threads() {
     let raw = b"abcdab0123456789--abcX-1234567abcYabcdefghijk".repeat(1500);
     let archive = encode(&raw, 1);
     assert_eq!(&archive[4..10], &[1, 6, 0, 16, 12, 0]);
@@ -39,10 +39,10 @@ fn default_round_trips_across_threads() {
 }
 
 #[test]
-fn default_empty_and_stored_archives_keep_the_v16_header() {
+fn v16_empty_and_stored_archives_keep_the_v16_header() {
     for raw in [b"".as_slice(), b"x"] {
         let mut archive = Vec::new();
-        compress_default(raw, &mut archive).unwrap();
+        compress_fast_v2_with_threads(raw, &mut archive, DEFAULT_FAST_CHUNK_LOG2, 0).unwrap();
         assert_eq!(&archive[4..8], &[1, 6, 0, 16]);
         if raw.is_empty() {
             assert_eq!(archive[HEADER], 0xff);
@@ -56,7 +56,7 @@ fn default_empty_and_stored_archives_keep_the_v16_header() {
 }
 
 #[test]
-fn default_trailer_hashes_the_uncompressed_stream_in_order() {
+fn v16_trailer_hashes_the_uncompressed_stream_in_order() {
     let mut raw = fixtures::seeded_bytes(4096);
     raw.extend([b'x'; 4096]);
     raw.extend(b"partial final chunk");
@@ -88,7 +88,14 @@ fn v16_accepts_baseline_but_rejects_other_modes_and_header_fields() {
     assert_eq!(raw, decoded);
 
     let archive = encode(&raw, 1);
-    for (index, value) in [(5, 7), (7, 17), (9, 1), (10, 1), (HEADER + 4, 3)] {
+    for (index, value) in [
+        (5, 8),
+        (7, 17),
+        (9, 1),
+        (10, 1),
+        (HEADER + 4, 3),
+        (HEADER + 4, 7),
+    ] {
         let mut invalid = archive.clone();
         invalid[index] = value;
         fix_header_crc(&mut invalid);
@@ -100,6 +107,73 @@ fn v16_accepts_baseline_but_rejects_other_modes_and_header_fields() {
     legacy[HEADER + 4] = 6;
     let error = decompress_with_threads(legacy.as_slice(), Vec::new(), 1).unwrap_err();
     assert_eq!(error.to_string(), "unsupported chunk mode");
+}
+
+#[test]
+fn v16_and_v17_archives_match_golden_hashes() {
+    let raw = b"trit v1.6 fixture: repeat-offset rans. ".repeat(129);
+    let mut legacy = Vec::new();
+    compress_fast_v2_with_threads(raw.as_slice(), &mut legacy, DEFAULT_FAST_CHUNK_LOG2, 1).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&legacy)),
+        "4dccac19baaddd3bf883a51d84b600cac5e4a8932729cb93a21eb6d83395a3a2"
+    );
+    let mut archive = Vec::new();
+    compress_default(raw.as_slice(), &mut archive).unwrap();
+    assert_eq!(archive[HEADER + 4], 7);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&archive)),
+        "ac55b66db50592009e86adc594183ebd717816795ef019818026ed3bb5b50547"
+    );
+}
+
+#[test]
+fn v17_digest_is_for_all_raw_bytes_in_stream_order() {
+    let mut mixed = fixtures::seeded_bytes(4096);
+    mixed.extend([b'x'; 4096]);
+    mixed.extend(b"partial final chunk");
+    for raw in [&[][..], b"x", mixed.as_slice()] {
+        let mut expected = None;
+        for threads in [0, 1, 3] {
+            let mut archive = Vec::new();
+            compress_default_with_threads(raw, &mut archive, 12, threads).unwrap();
+            assert_eq!(&archive[4..10], &[1, 7, 0, 32, 12, 0]);
+            assert_eq!(&archive[10..42], &[0; 32]);
+            assert!(archive.ends_with(blake3::hash(raw).as_bytes()));
+            if raw == mixed {
+                assert_eq!(archive[HEADER + 4], 0);
+                assert_eq!(archive[HEADER + FRAME + 4096 + 4], 7);
+            }
+            let mut decoded = Vec::new();
+            decompress_with_threads(archive.as_slice(), &mut decoded, threads).unwrap();
+            assert_eq!(decoded, raw);
+            if let Some(expected) = &expected {
+                assert_eq!(&archive, expected);
+            } else {
+                expected = Some(archive.clone());
+            }
+            *archive.last_mut().unwrap() ^= 1;
+            let error =
+                decompress_with_threads(archive.as_slice(), std::io::sink(), threads).unwrap_err();
+            assert_eq!(error.to_string(), "trailer BLAKE3 mismatch");
+        }
+    }
+}
+
+#[test]
+fn v17_rejects_mismatched_flag_and_v16_chunk_mode() {
+    let mut archive = Vec::new();
+    compress_default(&b"hello world ".repeat(100)[..], &mut archive).unwrap();
+    for (index, value, message) in [
+        (7, 16, "unsupported header flags for .trit version 1.7"),
+        (HEADER + 4, 6, "unsupported chunk mode"),
+    ] {
+        let mut invalid = archive.clone();
+        invalid[index] = value;
+        fix_header_crc(&mut invalid);
+        let error = decompress_with_threads(invalid.as_slice(), Vec::new(), 1).unwrap_err();
+        assert_eq!(error.to_string(), message);
+    }
 }
 
 #[test]
