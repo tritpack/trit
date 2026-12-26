@@ -371,16 +371,19 @@ fn encode_packed(raw: &[u8], probabilities: &[PackedByte], limit: usize) -> Opti
     Some(encoder.finish())
 }
 
+pub(crate) fn compact_baseline(len: usize) -> Pipeline<Order1> {
+    Pipeline::with_models(
+        Order1::new_sparse(),
+        best_order2(len),
+        HashMatchModel::new(),
+    )
+}
+
 pub(crate) fn encode_best_baseline(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
     if limit < 4 {
         return None;
     }
-    Pipeline::with_models(
-        Order1::new_sparse(),
-        best_order2(raw.len()),
-        HashMatchModel::new(),
-    )
-    .encode_packed(raw, limit)
+    compact_baseline(raw.len()).encode_packed(raw, limit)
 }
 
 fn best_order2(chunk_len: usize) -> Order2 {

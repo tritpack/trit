@@ -6,12 +6,130 @@ compression backed by a bundled ternary state space model. the model ships
 inside the binary and needs no download.
 
 - default (`trit`): byte-level lz77 with repeat offsets and four-way 10-bit byte rans,
-  1 mib chunks, all cores by default, around 5 mib peak rss.
+  1 mib chunks, all cores by default, 5 MiB peak RSS in the historical single-thread benchmark.
 - archival (`trit --best`): four-stream batched ternary ssm with an adaptive
   probability map, 4 mib chunks, one thread by default, 24 kib bundled model,
-  under 40 mib peak rss.
+  under 40 MiB peak RSS in that benchmark.
 - legacy bit-level (`trit --baseline`): the v1.1 bit-level mixer and binary
   rans codec without the ssm.
+
+## Quick start for this branch
+
+```sh
+cargo build --locked --release -p trit-cli
+./target/release/trit -c input.bin input.trit
+./target/release/trit -t input.trit
+./target/release/trit -l input.trit
+./target/release/trit -d input.trit restored.bin
+```
+
+The new commands below are available in the branch build. The published
+packages may have fewer options.
+
+## install
+
+with homebrew:
+
+```sh
+brew install tritpack/tap/trit
+```
+
+from source with cargo and rust 1.99.1 or newer:
+
+```sh
+cargo install --locked --git https://github.com/tritpack/trit --tag v1.5.0 trit-cli
+```
+
+or download the archive for your system from
+[github releases](https://github.com/tritpack/trit/releases), compare its
+sha256 digest with the companion checksum file, then extract `trit` into a
+directory on your path.
+
+## use
+
+```sh
+# fast everyday mode (default)
+trit -c input.bin input.trit
+trit -d input.trit restored.bin
+cmp input.bin restored.bin
+
+# tiny-footprint archival mode
+trit --best -c input.bin best.trit
+trit --best --threads 0 -c large.tar large.tar.trit
+trit -d best.trit restored-best.bin
+
+# pipe through stdin and stdout with '-'
+tar cf - dir | trit -c - - > dir.tar.trit
+trit -d - - < dir.tar.trit | tar xf -
+
+# print size, ratio, and speed to stderr
+trit --stats -c input.bin input.trit
+trit -v -d input.trit restored.bin
+```
+
+file output refuses to overwrite an existing destination and verifies the
+decoded bytes before publishing the file. stdout (`-`) refuses to write to a
+terminal and can emit partial output if an error occurs mid-stream.
+
+default compression and `-d` use all available cores (`--threads 0`).
+`--best`, `--baseline`, and `--weights` default to one thread to keep memory
+bounded; pass `--threads n` (or `--threads 0` for all cores) to override.
+parallel work splits across independent chunks and produces byte-identical
+archives at every thread count.
+
+`--weights model.tssm` tries a custom model instead of the one bundled with
+`--best`. if any chunk uses the custom model, decoding requires the same
+weights file. archives that use the bundled model decode without extra flags.
+both `--best` and `--weights` skip the ssm candidate when all 8 KiB samples from the
+beginning, middle and end look incompressible, still choosing between baseline and stored. this
+does not change decoding or the archive format.
+
+## Choosing a preset
+
+| Option | Codec | Chunk size |
+| --- | --- | --- |
+| `-1` through `-5` | fast | 64, 128, 256, 512 KiB, 1 MiB (default) |
+| `-6` | fast, tries two parses and keeps the smaller payload | 4 MiB |
+| `-7`, `-8` | baseline | 1 MiB, 4 MiB |
+| `-9` | same as `--best` | 4 MiB |
+
+Sizes can vary in either direction between presets. Choose one preset or
+mode. `--auto` tries fast compression on the first 64 KiB, then chooses best
+for samples of at least 8 KiB with a ratio strictly between 20% and 95%
+when the budget permits. It replays the sample, including on stdin.
+This heuristic favors fast mode for very repetitive or noisy data.
+
+```sh
+trit --auto --progress --memory-limit 256M -c input.bin auto.trit
+trit --json -l auto.trit
+trit --benchmark input.bin --json
+```
+
+- `-t` and `-l` decode to a sink and validate the full archive before reporting
+  success. Listing includes original and archive bytes and the number of
+  stored, baseline, fast and ternary chunks. Supply matching custom weights
+  when required.
+- `--json` writes statistics to stderr during transfers, keeping piped data
+  clean. Inspection and benchmarking write JSON to stdout. Benchmarking
+  uses a temporary archive, one verified run per codec and one thread by
+  default. It emits one JSON object per line.
+- `--progress` reports bytes read on stderr and estimates remaining input
+  time for regular files. It cannot predict final processing time.
+- `--memory-limit 256M` is a soft worker budget in MiB. The estimate per
+  worker is 128 MiB for decoding, 192 MiB for archival encoding or benchmarking,
+  and 8 MiB plus eight times the chunk size for fast encoding. Values too low
+  for one worker fail. Use operating system limits for a hard cap.
+
+## Archive compatibility
+
+This build reads formats 1.0 through 1.6. The default writer emits 1.6.
+Older readers may reject newer formats. Software release numbers and
+archive format versions are independent. See [FORMAT.md](FORMAT.md).
+
+## Measurements
+
+See [local comparison and scaling](benchmarks/README.md) for before-and-after
+data from this branch. The historical table below describes the tagged release.
 
 ## measured v1.5.0 benchmarks
 
@@ -70,64 +188,6 @@ cargo build --locked --release -p trit-cli -p trit-bench
   --corpus-dir ~/.cache/trit-bench/canterbury
 ```
 
-## install
-
-with homebrew:
-
-```sh
-brew install tritpack/tap/trit
-```
-
-from source with cargo and rust 1.99.1 or newer:
-
-```sh
-cargo install --locked --git https://github.com/tritpack/trit --tag v1.5.0 trit-cli
-```
-
-or download the archive for your system from
-[github releases](https://github.com/tritpack/trit/releases), compare its
-sha256 digest with the companion checksum file, then extract `trit` into a
-directory on your path.
-
-## use
-
-```sh
-# fast everyday mode (default)
-trit -c input.bin input.trit
-trit -d input.trit restored.bin
-cmp input.bin restored.bin
-
-# tiny-footprint archival mode
-trit --best -c input.bin best.trit
-trit --best --threads 0 -c large.tar large.tar.trit
-trit -d best.trit restored-best.bin
-
-# pipe through stdin and stdout with '-'
-tar cf - dir | trit -c - - > dir.tar.trit
-trit -d - - < dir.tar.trit | tar xf -
-
-# print size, ratio, and speed to stderr
-trit --stats -c input.bin input.trit
-trit -v -d input.trit restored.bin
-```
-
-file output refuses to overwrite an existing destination and verifies the
-decoded bytes before publishing the file. stdout (`-`) refuses to write to a
-terminal and can emit partial output if an error occurs mid-stream.
-
-default compression and `-d` use all available cores (`--threads 0`).
-`--best`, `--baseline`, and `--weights` default to one thread to keep memory
-bounded; pass `--threads n` (or `--threads 0` for all cores) to override.
-parallel work splits across independent chunks and produces byte-identical
-archives at every thread count.
-
-`--weights model.tssm` tries a custom model instead of the one bundled with
-`--best`. if any chunk uses the custom model, decoding requires the same
-weights file. archives that use the bundled model decode without extra flags.
-both `--best` and `--weights` skip the ssm candidate when the first 8 kib of a
-chunk looks incompressible, still choosing between baseline and stored. this
-does not change decoding or the archive format.
-
 ## read more
 
 - [architecture and profiling](ARCHITECTURE.md)
@@ -139,3 +199,8 @@ run `cargo test --locked --workspace` to check round trips, golden archives,
 and corruption handling.
 
 licensed under either [mit](LICENSE-MIT) or [apache 2.0](LICENSE-APACHE).
+
+- [Contributing](CONTRIBUTING.md)
+- [Reporting security issues](SECURITY.md)
+- [Changes](CHANGELOG.md)
+- [Roadmap](ROADMAP.md)

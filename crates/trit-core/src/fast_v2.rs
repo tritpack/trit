@@ -29,8 +29,8 @@ pub(crate) struct Encoder {
 }
 
 impl Encoder {
-    pub(crate) fn encode(&mut self, raw: &[u8], output: &mut Vec<u8>) {
-        self.parse(raw);
+    pub(crate) fn encode<const DENSE: bool>(&mut self, raw: &[u8], output: &mut Vec<u8>) {
+        self.parse::<DENSE>(raw);
         output.clear();
         output.resize(HEADER_LEN, 0);
         put_word(output, 0, self.ll_codes.len());
@@ -53,8 +53,12 @@ impl Encoder {
         output.extend_from_slice(&self.extra);
     }
 
-    fn parse(&mut self, raw: &[u8]) {
-        let hash_bits = raw.len().max(256).ilog2().min(HASH_BITS);
+    fn parse<const DENSE: bool>(&mut self, raw: &[u8]) {
+        let hash_bits = raw
+            .len()
+            .max(256)
+            .ilog2()
+            .min(if DENSE { 17 } else { HASH_BITS });
         self.table.clear();
         self.table.resize(1 << hash_bits, [0; 2]);
         self.long.clear();
@@ -80,7 +84,11 @@ impl Encoder {
             );
             if matched.len == 0 {
                 no_match += 1;
-                pos += 1 + (no_match >> 6).min(15);
+                pos += if DENSE {
+                    1
+                } else {
+                    1 + (no_match >> 6).min(15)
+                };
                 continue;
             }
             let mut matched = matched;
@@ -93,9 +101,16 @@ impl Encoder {
                     raw,
                     pos + 1,
                     reps,
-                    matched.len + 2,
+                    if DENSE { matched.len } else { matched.len + 2 },
                 );
-                if next.len > matched.len + 1 {
+                // Estimate saved literal bits minus explicit distance bits.
+                // The ordinary parse remains a candidate for the entire chunk.
+                let prefer_next = if DENSE && next.len > 0 {
+                    next.savings(pos + 1, reps) > matched.savings(pos, reps) + 6
+                } else {
+                    next.len > matched.len + 1
+                };
+                if prefer_next {
                     pos += 1;
                     matched = next;
                 }
@@ -154,6 +169,18 @@ fn put_word(output: &mut [u8], index: usize, value: usize) {
 struct Match {
     prev: usize,
     len: usize,
+}
+
+impl Match {
+    fn savings(self, pos: usize, reps: [usize; 3]) -> isize {
+        let offset = pos - self.prev;
+        let extra = if reps.contains(&offset) {
+            0
+        } else {
+            offset.ilog2() as isize
+        };
+        6 * self.len as isize - extra
+    }
 }
 
 #[inline]

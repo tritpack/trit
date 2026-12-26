@@ -5,6 +5,17 @@ pub(crate) fn likely_incompressible(raw: &[u8]) -> bool {
         return false;
     };
 
+    if !noisy(prefix) {
+        return false;
+    }
+    if raw.len() <= SAMPLE_LEN {
+        return true;
+    }
+    let last = raw.len() - SAMPLE_LEN;
+    noisy(&raw[last / 2..last / 2 + SAMPLE_LEN]) && noisy(&raw[last..])
+}
+
+fn noisy(prefix: &[u8]) -> bool {
     let mut counts = [0u32; 256];
     for &byte in prefix {
         counts[usize::from(byte)] += 1;
@@ -48,6 +59,16 @@ mod tests {
                 seed as u8
             })
             .collect()
+    }
+
+    #[test]
+    fn detects_structure_beyond_the_prefix() {
+        let noise = random_prefix();
+        let data = [&noise[..], &[0; SAMPLE_LEN], &noise[..]].concat();
+        assert!(!likely_incompressible(&data));
+        assert!(!likely_incompressible(
+            &[&noise[..], &[0; SAMPLE_LEN]].concat()
+        ));
     }
 
     #[test]

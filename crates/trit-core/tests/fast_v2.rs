@@ -101,3 +101,27 @@ fn parallel_decode_reports_first_corrupt_chunk_in_order() {
     );
     assert_eq!(decoded, vec![b'x'; 4096]);
 }
+
+#[test]
+fn dense_never_exceeds_same_chunk_fast_size() {
+    for raw in [
+        include_bytes!("../../../FORMAT.md").repeat(5),
+        b"x".repeat(9000),
+        vec![],
+    ] {
+        let fast = encode(&raw, 1);
+        let mut previous = None;
+        for threads in [1, 4] {
+            let mut dense = Vec::new();
+            trit_core::compress_dense(&raw[..], &mut dense, 12, threads).unwrap();
+            assert!(dense.len() <= fast.len());
+            let mut out = Vec::new();
+            decompress_with_threads(&dense[..], &mut out, threads).unwrap();
+            assert_eq!(out, raw);
+            if let Some(expected) = previous {
+                assert_eq!(dense, expected);
+            }
+            previous = Some(dense);
+        }
+    }
+}

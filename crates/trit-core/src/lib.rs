@@ -102,7 +102,7 @@ pub fn compress_with_threads(
     compress_inner(input, output, chunk_log2, threads, None)
 }
 
-/// Tries baseline modeling for every chunk and SSM modeling unless a prefix
+/// Tries baseline modeling for every chunk and SSM modeling unless a multi-region
 /// probe suggests the chunk is incompressible. The smallest payload wins,
 /// preferring stored, then baseline, then SSM on ties. The archive references
 /// the external weights only if an SSM chunk is emitted.
@@ -164,7 +164,7 @@ pub fn compress_fast_with_threads(
     chunk_log2: u8,
     threads: usize,
 ) -> io::Result<()> {
-    compress_lz(input, output, chunk_log2, threads, FastMode::V1)
+    compress_lz(input, output, chunk_log2, threads, FastMode::V1, false)
 }
 
 /// writes a deterministic v1.6 archive in independent chunks.
@@ -182,7 +182,7 @@ pub fn compress_default_with_threads(
     chunk_log2: u8,
     threads: usize,
 ) -> io::Result<()> {
-    compress_lz(input, output, chunk_log2, threads, FastMode::V2)
+    compress_lz(input, output, chunk_log2, threads, FastMode::V2, false)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -200,12 +200,23 @@ impl FastMode {
     }
 }
 
+/// Also try a denser cost-aware parse per chunk, retaining the smaller payload.
+pub fn compress_dense(
+    input: impl Read,
+    output: impl Write,
+    chunk_log2: u8,
+    threads: usize,
+) -> io::Result<()> {
+    compress_lz(input, output, chunk_log2, threads, FastMode::V2, true)
+}
+
 fn compress_lz(
     mut input: impl Read,
     mut output: impl Write,
     chunk_log2: u8,
     threads: usize,
     mode: FastMode,
+    dense: bool,
 ) -> io::Result<()> {
     let max_chunk = chunk_size(chunk_log2)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid chunk_log2"))?;
@@ -246,7 +257,15 @@ fn compress_lz(
                     FAST_LZ_RANS
                 }
                 FastMode::V2 => {
-                    lane.fast_v2_encoder.encode(&job.raw, &mut job.encoded);
+                    lane.fast_v2_encoder
+                        .encode::<false>(&job.raw, &mut job.encoded);
+                    if dense {
+                        lane.fast_v2_encoder
+                            .encode::<true>(&job.raw, &mut lane.alternate);
+                        if lane.alternate.len() < job.encoded.len() {
+                            std::mem::swap(&mut job.encoded, &mut lane.alternate);
+                        }
+                    }
                     FAST_V2_LZ_RANS
                 }
             };
@@ -326,6 +345,7 @@ fn compress_inner(
         }
 
         workers.run(&mut jobs[..batch], |lane, job| {
+            job.raw_crc = crc32c(&job.raw);
             (job.mode, job.encoded) = lane.encode(&job.raw, ssm, batch_weights.as_ref());
         });
 
@@ -354,7 +374,7 @@ fn compress_inner(
             frame[..4].copy_from_slice(&len_bytes);
             frame[4] = job.mode;
             frame[5..9].copy_from_slice(&(encoded.len() as u32).to_be_bytes());
-            frame[9..13].copy_from_slice(&crc32c(payload).to_be_bytes());
+            frame[9..13].copy_from_slice(&job.raw_crc.to_be_bytes());
             // A non-SSM prefix may be arbitrarily long. Spool it until the
             // header version is known instead of holding it all in memory.
             let writer: &mut dyn Write = if header_written {
@@ -443,7 +463,7 @@ pub fn decompress_with_weights(
     threads: usize,
     weights: Option<&SsmWeights>,
 ) -> io::Result<()> {
-    decompress_inner(input, output, threads, weights, false)
+    decompress_inner(input, output, threads, weights, false).map(|_| ())
 }
 
 /// Like [decompress_with_weights], using the bundled model for the archive's
@@ -454,7 +474,28 @@ pub fn decompress_with_bundled_weights(
     threads: usize,
     weights: Option<&SsmWeights>,
 ) -> io::Result<()> {
-    decompress_inner(input, output, threads, weights, true)
+    decompress_inner(input, output, threads, weights, true).map(|_| ())
+}
+
+/// Counts from a completely verified archive. No payloads are retained.
+#[derive(Debug, Default)]
+pub struct ArchiveInfo {
+    pub minor: u8,
+    pub max_chunk: usize,
+    pub original: u64,
+    pub stored: u64,
+    pub baseline: u64,
+    pub fast: u64,
+    pub ssm: u64,
+}
+
+/// Decode to a sink, verifying every chunk, the trailer and EOF.
+pub fn inspect(
+    input: impl Read,
+    threads: usize,
+    weights: Option<&SsmWeights>,
+) -> io::Result<ArchiveInfo> {
+    decompress_inner(input, io::sink(), threads, weights, true)
 }
 
 fn decompress_inner(
@@ -463,8 +504,13 @@ fn decompress_inner(
     threads: usize,
     weights: Option<&SsmWeights>,
     bundled: bool,
-) -> io::Result<()> {
+) -> io::Result<ArchiveInfo> {
     let header = read_header(&mut input)?;
+    let mut info = ArchiveInfo {
+        minor: header.minor,
+        max_chunk: header.max_chunk,
+        ..Default::default()
+    };
     let legacy;
     let weights = match (weights, header.ssm, bundled) {
         (None, Some((SsmMode::Fast | SsmMode::Batch, _)), true) => Some(fast_weights()?),
@@ -511,7 +557,10 @@ fn decompress_inner(
 
         workers.run(&mut jobs[..batch], |lane, job| {
             let decoded = match job.mode {
-                MODELED => lane.baseline().decode(&job.payload, &mut job.chunk),
+                MODELED => lane
+                    .baseline
+                    .get_or_insert_with(|| modeled::compact_baseline(job.chunk.len()))
+                    .decode(&job.payload, &mut job.chunk),
                 SSM_MODELED => lane
                     .ssm(matching_weights.unwrap())
                     .decode(&job.payload, &mut job.chunk),
@@ -544,11 +593,19 @@ fn decompress_inner(
         for job in &mut jobs[..batch] {
             std::mem::replace(&mut job.result, Ok(()))?;
             total_len = add_length(total_len, job.chunk.len())?;
+            match job.mode {
+                STORED => info.stored += 1,
+                MODELED => info.baseline += 1,
+                FAST_LZ_RANS | FAST_V2_LZ_RANS => info.fast += 1,
+                _ => info.ssm += 1,
+            }
             sha.update(&job.chunk);
             output.write_all(&job.chunk)?;
         }
         if stop? {
-            return verify_trailer(&mut input, total_len, sha);
+            verify_trailer(&mut input, total_len, sha)?;
+            info.original = total_len;
+            return Ok(info);
         }
     }
 }
@@ -664,6 +721,7 @@ struct Workers {
 
 #[derive(Default)]
 struct Lane {
+    alternate: Vec<u8>,
     baseline: Option<modeled::Pipeline<Order1>>,
     ssm: Option<modeled::Pipeline<TernarySsm>>,
     fast: Option<fast::FastEncoder>,
@@ -684,6 +742,10 @@ impl Lane {
         options: Option<(SsmMode, &SsmWeights)>,
         batch_weights: Option<&BatchedSsmWeights>,
     ) -> (u8, Vec<u8>) {
+        if options.is_none() {
+            return modeled::encode_best_baseline(raw, raw.len().saturating_sub(1))
+                .map_or_else(|| (STORED, Vec::new()), |payload| (MODELED, payload));
+        }
         if let Some((SsmMode::Batch, weights)) = options {
             if raw.len() <= modeled::BatchPipeline::MIN_PAYLOAD_LEN
                 || probe::likely_incompressible(raw)
@@ -813,6 +875,7 @@ fn fill_chunk(input: &mut impl Read, chunk: &mut [u8]) -> io::Result<usize> {
 }
 
 struct Header {
+    minor: u8,
     max_chunk: usize,
     fast: Option<FastMode>,
     ssm: Option<(SsmMode, [u8; 32])>,
@@ -876,6 +939,7 @@ fn read_header(input: &mut impl Read) -> io::Result<Header> {
     };
     let max_chunk = chunk_size(header[8]).ok_or_else(|| invalid("invalid chunk_log2"))?;
     Ok(Header {
+        minor: header[5],
         max_chunk,
         fast,
         ssm,

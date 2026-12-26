@@ -1,5 +1,21 @@
 # trit architecture
 
+## Archival candidate selection
+
+```mermaid
+flowchart LR
+    A[Raw chunk] --> B[Stored bytes]
+    A --> C[Baseline model]
+    A --> D{All samples noisy?}
+    D -->|No| E[Four ternary streams]
+    E --> F[Adaptive probabilities]
+    F --> G[Binary rANS]
+    C --> G
+    B --> H[Smallest valid payload]
+    G --> H
+    H --> I[Frame with CRC32C]
+```
+
 ## codec modes
 
 trit splits input into independent chunks so work parallelizes across cores
@@ -15,6 +31,11 @@ bounded lazy lookahead. it sends
 literals and the three sequence code streams through independent 10-bit
 four-way byte rans coders. extra bits are packed separately. the writer
 chooses a stored chunk when the compressed payload is not smaller.
+
+Level 6 also tries a second parse using a larger table, exhaustive position
+sampling between matches and a lazy match score that estimates six bits per
+literal saved minus explicit offset bits. The encoder compares actual payload
+lengths and keeps the original parse on ties. Both use the same decoder.
 
 ### legacy fast mode (v1.3)
 
@@ -95,20 +116,19 @@ and links it to the integer reference.
 each mode picks the smallest valid representation per chunk, with ties favoring
 the lower mode number:
 
-- default (`trit`): mode 3 or stored (mode 0).
+- default (`trit`): mode 6 or stored (mode 0).
 - `--baseline`: mode 1 or stored (mode 0).
 - `--weights`: stored (mode 0), mode 1, or mode 2.
 - `--best`: stored (mode 0), mode 1, or mode 5.
 
-before trying any ssm candidate (`--best` or `--weights`), an 8 kib prefix
-probe checks the chunk's order-0 collision probability and four-byte window
-repeats. if the prefix looks incompressible, the encoder skips ssm
+before trying any ssm candidate (`--best` or `--weights`), an 8 KiB probe at the start, middle and end checks the chunk's order-0 collision probability and four-byte window
+repeats. if all samples look incompressible, the encoder skips ssm
 initialization and encoding for that chunk and still chooses between baseline
 and stored. stored chunks can still be larger than the original after archive
 framing. the decoder only runs the model selected by each chunk.
 
-readers accept format major 1, minor 0 through 5 (including legacy 1.2 and 1.4
-archives). the fast writer always emits format 1.3. the baseline writer emits
+readers accept format major 1, minor 0 through 6 (including legacy 1.2 and 1.4
+archives). the default writer emits format 1.6 and the legacy fast API emits 1.3. the baseline writer emits
 format 1.1. `--weights` emits 1.2 and `--best` emits 1.5 only when at least one
 chunk selects an ssm mode; otherwise both emit the same 1.1 archive as
 `--baseline`. ssm headers record the model id and sha256 digest of the exact
