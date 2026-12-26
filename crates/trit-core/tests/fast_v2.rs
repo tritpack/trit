@@ -125,3 +125,50 @@ fn dense_never_exceeds_same_chunk_fast_size() {
         }
     }
 }
+
+#[test]
+fn parallel_output_errors_stop_publication_in_order() {
+    use std::io::{self, Write};
+    struct FailAfterOne(Vec<u8>);
+    impl Write for FailAfterOne {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if !self.0.is_empty() {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.0.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut raw = include_bytes!("../../../FORMAT.md").to_vec();
+    raw.resize(4096 * 8, 0);
+    let z = encode(&raw, 4);
+    let mut sink = FailAfterOne(Vec::new());
+    let error = decompress_with_threads(&z[..], &mut sink, 4).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(sink.0, &raw[..4096]);
+}
+
+#[test]
+fn large_entropy_streams_decode_identically() {
+    let mut state = 42u32;
+    let raw: Vec<u8> = (0..1 << 20)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state & 63) as u8
+        })
+        .collect();
+    let mut archive = Vec::new();
+    compress_default_with_threads(&raw[..], &mut archive, 20, 1).unwrap();
+    assert_eq!(archive[HEADER + 4], 6);
+    assert!(archive.len() > 128 * 1024 + HEADER + FRAME + 41);
+    for workers in [1, 2, 4] {
+        let mut decoded = Vec::new();
+        decompress_with_threads(&archive[..], &mut decoded, workers).unwrap();
+        assert_eq!(decoded, raw);
+    }
+}

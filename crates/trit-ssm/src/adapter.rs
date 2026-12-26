@@ -92,6 +92,7 @@ impl<P: BytePredictor> BitModel for ByteToBit<P> {
         clamp_prob((ones * u32::from(PROB_ONE) + node / 2) / node)
     }
 
+    #[inline]
     fn update(&mut self, bit: bool) {
         self.partial = (self.partial << 1) | u32::from(bit);
         if self.partial >= 256 {

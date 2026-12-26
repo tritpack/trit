@@ -138,6 +138,31 @@ workers own separate model state, and chunks are written in input order
 regardless of thread count. see the [archive format](FORMAT.md) for framing
 details.
 
+## Scheduling and verification
+
+The worker count limits both the input batch and the Rayon pool. Trit delays
+thread creation until a batch is ready. One task runs inline. In a larger
+batch, each worker sends its completed buffer back through a one-slot channel.
+The calling thread takes those buffers in input order. It updates SHA-256
+and can write earlier frames while later chunks are still running. No extra
+queue of payload copies is needed. A failed write drops the receivers. The
+scope waits for outstanding tasks before returning the error.
+
+When there are at least two workers per chunk, a mode 5 frame of at least
+64 KiB can split its four streams across spare workers. Encoding can score
+the baseline at the same time. The baseline still wins equal-sized ties.
+Mode 6 payloads of at least 128 KiB can decode the literal and three sequence
+streams concurrently before replaying the LZ77 matches. CRC32C is checked
+after reconstruction. Thread counts never change the archive layout.
+
+On little-endian ARM64 Linux and macOS, the RustCrypto SHA-256 backend uses
+runtime CPU detection. Hardware and portable paths produce the same trailer.
+The NEON model kernel converts decay from Q15 to Q31 and uses a rounded
+doubling multiply-high. The narrow path requires an absolute input update
+of at most 32,768. Larger values use wide arithmetic. NEON encoding can
+share initial predictor work between the first stream and baseline, while
+single-thread decoding can evaluate four streams in a batch.
+
 ## what profiling changed
 
 the [predictor profile](crates/trit-ssm/BENCHMARK.md) isolates scalar and
@@ -145,7 +170,7 @@ vector ssm inference with generated weights on one xeon core, where the best of
 five trials improved from 44.382 to 169.134 kb/s across two optimization
 rounds. the optimized path caches first-layer projections by byte because they
 depend only on the embedding and fixed weights, and uses avx2 vector kernels on
-x86-64 with portable integer kernels elsewhere. tests compare every optimized
+x86-64, NEON on ARM64 and portable integer fallbacks. tests compare every optimized
 path against the scalar reference equations.
 
 v1.3 through v1.5 moved the end-to-end bottlenecks at both tiers:

@@ -1,11 +1,13 @@
 use std::io;
 
+use rayon::prelude::*;
+
 use trit_lz::{DEFAULT_MIN_LEN, DEFAULT_TABLE_LOG2, HashMatchModel, MatchModel};
 use trit_rans::{BitDecoder, BitEncoder, RansDecoder, RansEncoder};
 use trit_ssm::{
     BASELINE_MODEL_ID, BatchedSsmWeights, BatchedTernarySsm, BitCtx, BitModel, BytePredictor,
     ByteToBit, Counter, DEFAULT_LEARNING_RATE, Dist256, MIXER_CONTEXTS, Mixer, ModelId, Order0,
-    Order1, Order2, fixed::PROB_ONE, mixer_context,
+    Order1, Order2, TernarySsm, fixed::PROB_ONE, mixer_context,
 };
 
 pub(crate) struct Pipeline<P> {
@@ -67,6 +69,7 @@ impl<P: BytePredictor> Pipeline<P> {
         self.blend.mixer.reset();
     }
 
+    #[inline(always)]
     fn step<E>(
         &mut self,
         ctx: &BitCtx,
@@ -206,6 +209,7 @@ impl<P: BytePredictor> FastPipeline<P> {
         neural
     }
 
+    #[inline(always)]
     fn step<E>(
         &mut self,
         baseline: &mut Pipeline<Order1>,
@@ -436,7 +440,7 @@ pub(crate) fn encode_batch_independently(
     }
     let encoded = {
         let mut baseline = batch_baseline(best_order2(raw.len()));
-        let mut fast = FastPipeline::new(trit_ssm::TernarySsm::new(weights.clone()));
+        let mut fast = FastPipeline::new(TernarySsm::new(weights.clone()));
         let mut probabilities = Vec::with_capacity(stream_len(raw.len(), 0));
         let mut tail = raw;
         std::array::from_fn(|i| {
@@ -455,7 +459,7 @@ pub(crate) fn encode_batch_independently(
 }
 
 fn encode_independent_lane(
-    fast: &mut FastPipeline<trit_ssm::TernarySsm>,
+    fast: &mut FastPipeline<TernarySsm>,
     baseline: &mut Pipeline<Order1>,
     lane: &[u8],
     probabilities: &mut Vec<PackedByte>,
@@ -493,7 +497,7 @@ fn encode_batch_sharing_prefix(
     let prefix_len = stream_len(raw.len(), 0);
     let (prefix, mut tail) = raw.split_at(prefix_len);
     let mut shared = batch_baseline(Order2::new_lazy());
-    let mut fast = FastPipeline::new(trit_ssm::TernarySsm::new(weights.clone()));
+    let mut fast = FastPipeline::new(TernarySsm::new(weights.clone()));
     let mut fallback = Blend::new(HashMatchModel::new());
     let mut fallback_probs = Vec::with_capacity(raw.len());
     let mut probabilities = Vec::with_capacity(prefix_len);
@@ -568,6 +572,59 @@ fn assemble_batch(encoded: [Vec<u8>; 4]) -> Vec<u8> {
     payload
 }
 
+// These functions only run inside the caller's existing Rayon pool.
+// Keep byte ranges in wire order, irrespective of task completion order.
+pub(crate) fn encode_parallel(
+    weights: &crate::SsmWeights,
+    raw: &[u8],
+) -> (Option<Vec<u8>>, Vec<u8>) {
+    let (baseline, batched) = rayon::join(
+        || encode_best_baseline(raw, raw.len().saturating_sub(1)),
+        || {
+            let mut tail = raw;
+            let inputs: [_; 4] =
+                std::array::from_fn(|i| tail.split_off(..stream_len(raw.len(), i)).unwrap());
+            let mut encoded: [Vec<u8>; 4] = Default::default();
+            encoded
+                .par_iter_mut()
+                .zip(inputs)
+                .for_each(|(output, input)| {
+                    let mut baseline = batch_baseline(best_order2(input.len()));
+                    let mut fast = FastPipeline::new(TernarySsm::new(weights.clone()));
+                    *output = encode_independent_lane(
+                        &mut fast,
+                        &mut baseline,
+                        input,
+                        &mut Vec::with_capacity(input.len()),
+                        usize::MAX,
+                    )
+                    .unwrap();
+                });
+            assemble_batch(encoded)
+        },
+    );
+    (baseline.filter(|b| b.len() <= batched.len()), batched)
+}
+
+pub(crate) fn decode_parallel(
+    weights: &crate::SsmWeights,
+    payload: &[u8],
+    mut raw: &mut [u8],
+) -> io::Result<()> {
+    let decoders = batch_decoders(payload)?;
+    let len = raw.len();
+    let outputs: [_; 4] = std::array::from_fn(|i| raw.split_off_mut(..stream_len(len, i)).unwrap());
+    outputs
+        .into_par_iter()
+        .zip(decoders)
+        .try_for_each(|(out, decoder)| {
+            let mut baseline = batch_baseline(best_order2(out.len()));
+            FastPipeline::new(TernarySsm::new(weights.clone()))
+                .decode_stream(&mut baseline, decoder, out)
+                .map_err(invalid_batch_rans)
+        })
+}
+
 pub(crate) fn decode_batch_independently(
     weights: &crate::SsmWeights,
     payload: &[u8],
@@ -575,7 +632,7 @@ pub(crate) fn decode_batch_independently(
 ) -> io::Result<()> {
     let decoders = batch_decoders(payload)?;
     let mut baseline = batch_baseline(Order2::default());
-    let mut fast = FastPipeline::new(trit_ssm::TernarySsm::new(weights.clone()));
+    let mut fast = FastPipeline::new(TernarySsm::new(weights.clone()));
     let raw_len = raw.len();
     for (i, decoder) in decoders.into_iter().enumerate() {
         let lane = raw.split_off_mut(..stream_len(raw_len, i)).unwrap();

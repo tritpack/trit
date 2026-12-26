@@ -74,8 +74,13 @@ terminal and can emit partial output if an error occurs mid-stream.
 default compression and `-d` use all available cores (`--threads 0`).
 `--best`, `--baseline`, and `--weights` default to one thread to keep memory
 bounded; pass `--threads n` (or `--threads 0` for all cores) to override.
-parallel work splits across independent chunks and produces byte-identical
-archives at every thread count.
+Trit also uses spare workers for independent streams inside eligible chunks.
+Every thread count produces byte-identical archives.
+
+For faster archival compression, try `trit --best --threads 4 -c input.bin input.trit`.
+The extra workers use more memory on large files. Use `trit -l input.trit`
+to see whether the ternary model won. A baseline chunk still decodes
+sequentially within that chunk.
 
 `--weights model.tssm` tries a custom model instead of the one bundled with
 `--best`. if any chunk uses the custom model, decoding requires the same
@@ -128,8 +133,10 @@ archive format versions are independent. See [FORMAT.md](FORMAT.md).
 
 ## Measurements
 
-See [local comparison and scaling](benchmarks/README.md) for before-and-after
-data from this branch. The historical table below describes the tagged release.
+[Apple Silicon speed comparison](benchmarks/SPEED.md) covers the current
+build, the previous branch build and Zstd, with file I/O and startup included.
+
+See [earlier measurements](benchmarks/README.md) for the first round of changes. The historical table below describes the tagged release.
 
 ## measured v1.5.0 benchmarks
 

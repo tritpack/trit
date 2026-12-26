@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Accelerated ARM64 checksums and integer prediction, skipped a redundant
+  coding pass for uniform byte tables and reduced LZ77 replay overhead.
+- Delayed worker startup, overlapped output with coding and allowed
+  independent streams to use spare workers without changing the format.
+- Added [file-level speed comparisons against Zstd](benchmarks/SPEED.md).
+
 - Added full-stream verification and inspection, per-codec chunk counts,
   JSON output, progress, worker budgeting and a local benchmark command.
 - Added nine compression presets, sample-based automatic selection and a

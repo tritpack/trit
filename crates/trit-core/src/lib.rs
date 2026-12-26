@@ -11,7 +11,7 @@ use std::{
 };
 
 use crc32c::crc32c;
-use rayon::prelude::*;
+
 use sha2::{Digest, Sha256};
 use trit_ssm::{BASELINE_MODEL_ID, BatchedSsmWeights, Order1, TernarySsm};
 
@@ -47,6 +47,7 @@ const FAST_LZ_RANS: u8 = 3;
 const FAST_SSM_MODELED: u8 = 4;
 const BATCH_SSM_MODELED: u8 = 5;
 const FAST_V2_LZ_RANS: u8 = 6;
+const PARALLEL_MIN: usize = 64 * 1024;
 const END: u8 = 0xff;
 
 #[derive(Clone, Copy)]
@@ -220,7 +221,7 @@ fn compress_lz(
 ) -> io::Result<()> {
     let max_chunk = chunk_size(chunk_log2)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid chunk_log2"))?;
-    let mut workers = Workers::new(threads)?;
+    let mut workers = Workers::new(threads);
     let mut header = [0; HEADER_LEN];
     header[..4].copy_from_slice(MAGIC);
     let (minor, flags) = mode.header();
@@ -250,49 +251,53 @@ fn compress_lz(
             }
         }
 
-        workers.run(&mut jobs[..batch], |lane, job| {
-            let frame = match mode {
-                FastMode::V1 => {
-                    job.encoded = lane.fast().encode(&job.raw);
-                    FAST_LZ_RANS
-                }
-                FastMode::V2 => {
-                    lane.fast_v2_encoder
-                        .encode::<false>(&job.raw, &mut job.encoded);
-                    if dense {
-                        lane.fast_v2_encoder
-                            .encode::<true>(&job.raw, &mut lane.alternate);
-                        if lane.alternate.len() < job.encoded.len() {
-                            std::mem::swap(&mut job.encoded, &mut lane.alternate);
-                        }
+        workers.run(
+            &mut jobs[..batch],
+            batch,
+            |lane, job| {
+                let frame = match mode {
+                    FastMode::V1 => {
+                        job.encoded = lane.fast().encode(&job.raw);
+                        FAST_LZ_RANS
                     }
-                    FAST_V2_LZ_RANS
-                }
-            };
-            job.mode = if job.encoded.len() < job.raw.len() {
-                frame
-            } else {
-                STORED
-            };
-            job.raw_crc = crc32c(&job.raw);
-        });
-        for job in &jobs[..batch] {
-            let raw_len = job.raw.len();
-            total_len = add_length(total_len, raw_len)?;
-            sha.update(&job.raw);
-            let payload = if job.mode == STORED {
-                &job.raw
-            } else {
-                &job.encoded
-            };
-            let mut frame = [0; 4 + FRAME_FIELDS_LEN];
-            frame[..4].copy_from_slice(&(raw_len as u32).to_be_bytes());
-            frame[4] = job.mode;
-            frame[5..9].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-            frame[9..].copy_from_slice(&job.raw_crc.to_be_bytes());
-            output.write_all(&frame)?;
-            output.write_all(payload)?;
-        }
+                    FastMode::V2 => {
+                        lane.fast_v2_encoder
+                            .encode::<false>(&job.raw, &mut job.encoded);
+                        if dense {
+                            lane.fast_v2_encoder
+                                .encode::<true>(&job.raw, &mut lane.alternate);
+                            if lane.alternate.len() < job.encoded.len() {
+                                std::mem::swap(&mut job.encoded, &mut lane.alternate);
+                            }
+                        }
+                        FAST_V2_LZ_RANS
+                    }
+                };
+                job.mode = if job.encoded.len() < job.raw.len() {
+                    frame
+                } else {
+                    STORED
+                };
+                job.raw_crc = crc32c(&job.raw);
+            },
+            |job| {
+                let raw_len = job.raw.len();
+                total_len = add_length(total_len, raw_len)?;
+                sha.update(&job.raw);
+                let payload = if job.mode == STORED {
+                    &job.raw
+                } else {
+                    &job.encoded
+                };
+                let mut frame = [0; 4 + FRAME_FIELDS_LEN];
+                frame[..4].copy_from_slice(&(raw_len as u32).to_be_bytes());
+                frame[4] = job.mode;
+                frame[5..9].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+                frame[9..].copy_from_slice(&job.raw_crc.to_be_bytes());
+                output.write_all(&frame)?;
+                output.write_all(payload)
+            },
+        )?;
     }
 
     let mut trailer = [0; 41];
@@ -311,11 +316,11 @@ fn compress_inner(
 ) -> io::Result<()> {
     let max_chunk = chunk_size(chunk_log2)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid chunk_log2"))?;
-    let mut workers = Workers::new(threads)?;
+    let mut workers = Workers::new(threads);
 
     let mut header_written = ssm.is_none();
     let batch_weights = ssm
-        .filter(|(mode, _)| matches!(mode, SsmMode::Batch) && !use_independent_batch())
+        .filter(|(mode, _)| matches!(mode, SsmMode::Batch) && !use_independent_encoder())
         .map(|(_, weights)| BatchedSsmWeights::new(weights.clone()));
     if header_written {
         write_header(&mut output, chunk_log2, None)?;
@@ -325,9 +330,10 @@ fn compress_inner(
     let mut jobs: Vec<EncodeJob> = Vec::new();
     let mut sha = Sha256::new();
     let mut total_len = 0;
-    loop {
+    let mut eof = false;
+    while !eof {
         let mut batch = 0;
-        while batch < workers.width() {
+        while batch < workers.width() && !eof {
             if jobs.len() == batch {
                 jobs.push(EncodeJob::default());
             }
@@ -335,6 +341,7 @@ fn compress_inner(
             job.raw.resize(max_chunk, 0);
             let len = fill_chunk(&mut input, &mut job.raw)?;
             job.raw.truncate(len);
+            eof = len < max_chunk;
             if len == 0 {
                 break;
             }
@@ -344,15 +351,35 @@ fn compress_inner(
             break;
         }
 
-        workers.run(&mut jobs[..batch], |lane, job| {
-            job.raw_crc = crc32c(&job.raw);
-            (job.mode, job.encoded) = lane.encode(&job.raw, ssm, batch_weights.as_ref());
-        });
+        let parallel = workers.width() / batch >= 2;
+        let mut tasks = batch;
+        if parallel && matches!(ssm, Some((SsmMode::Batch, _))) {
+            tasks += 4 * jobs[..batch]
+                .iter()
+                .filter(|j| j.raw.len() >= PARALLEL_MIN)
+                .count();
+        }
+        workers.run(
+            &mut jobs[..batch],
+            tasks,
+            |lane, job| {
+                job.raw_crc = crc32c(&job.raw);
+                (job.mode, job.encoded) =
+                    lane.encode(&job.raw, ssm, batch_weights.as_ref(), parallel);
+            },
+            |job| {
+                total_len = add_length(total_len, job.raw.len())?;
+                sha.update(&job.raw);
+                Ok(())
+            },
+        )?;
 
-        if !header_written
-            && ssm.is_some_and(|(mode, _)| jobs[..batch].iter().any(|job| job.mode == mode.frame()))
-        {
-            write_header(&mut output, chunk_log2, ssm)?;
+        // The last partial batch settles the header even when no SSM
+        // frame won. Send it directly instead of spooling it to disk.
+        let selected =
+            ssm.filter(|(mode, _)| jobs[..batch].iter().any(|job| job.mode == mode.frame()));
+        if !header_written && (eof || selected.is_some()) {
+            write_header(&mut output, chunk_log2, selected)?;
             flush_pending(&mut output, pending.take())?;
             header_written = true;
         }
@@ -360,9 +387,6 @@ fn compress_inner(
         for job in &jobs[..batch] {
             let payload = job.raw.as_slice();
             let len = payload.len();
-            total_len = add_length(total_len, len)?;
-            sha.update(payload);
-
             let encoded = if job.mode == STORED {
                 payload
             } else {
@@ -387,9 +411,6 @@ fn compress_inner(
             };
             writer.write_all(&frame)?;
             writer.write_all(encoded)?;
-        }
-        if batch < workers.width() {
-            break;
         }
     }
 
@@ -525,8 +546,8 @@ fn decompress_inner(
             .ssm
             .is_some_and(|(_, hash)| hash == weights.weights_hash())
     });
-    let mut workers = Workers::new(threads)?;
-    let independent_batch = use_independent_batch();
+    let mut workers = Workers::new(threads);
+    let independent_batch = use_independent_decoder();
     let batch_weights = matching_weights
         .filter(|_| !independent_batch && matches!(header.ssm, Some((SsmMode::Batch, _))))
         .map(|weights| BatchedSsmWeights::new(weights.clone()));
@@ -555,53 +576,76 @@ fn decompress_inner(
             }
         }
 
-        workers.run(&mut jobs[..batch], |lane, job| {
-            let decoded = match job.mode {
-                MODELED => lane
-                    .baseline
-                    .get_or_insert_with(|| modeled::compact_baseline(job.chunk.len()))
-                    .decode(&job.payload, &mut job.chunk),
-                SSM_MODELED => lane
-                    .ssm(matching_weights.unwrap())
-                    .decode(&job.payload, &mut job.chunk),
-                FAST_LZ_RANS => fast::decode(&job.payload, &mut job.chunk),
-                FAST_V2_LZ_RANS => lane.fast_v2_decoder.decode(&job.payload, &mut job.chunk),
-                FAST_SSM_MODELED => {
-                    let (baseline, fast_ssm) = lane.fast_ssm(matching_weights.unwrap());
-                    fast_ssm.decode(baseline, &job.payload, &mut job.chunk)
-                }
-                BATCH_SSM_MODELED if independent_batch => modeled::decode_batch_independently(
-                    matching_weights.unwrap(),
-                    &job.payload,
-                    &mut job.chunk,
-                ),
-                BATCH_SSM_MODELED => {
-                    modeled::BatchPipeline::new(batch_weights.as_ref().unwrap(), job.chunk.len())
-                        .decode(&job.payload, &mut job.chunk)
-                }
-                _ => Ok(()),
-            };
-            job.result = decoded.and_then(|()| {
-                if crc32c(&job.chunk) == job.raw_crc {
-                    Ok(())
-                } else {
-                    Err(invalid("chunk CRC32C mismatch"))
-                }
-            });
-        });
-
-        for job in &mut jobs[..batch] {
-            std::mem::replace(&mut job.result, Ok(()))?;
-            total_len = add_length(total_len, job.chunk.len())?;
-            match job.mode {
-                STORED => info.stored += 1,
-                MODELED => info.baseline += 1,
-                FAST_LZ_RANS | FAST_V2_LZ_RANS => info.fast += 1,
-                _ => info.ssm += 1,
-            }
-            sha.update(&job.chunk);
-            output.write_all(&job.chunk)?;
+        let parallel = workers.width() / batch.max(1) >= 2;
+        let mut tasks = batch;
+        if parallel {
+            tasks += 3 * jobs[..batch]
+                .iter()
+                .filter(|j| j.has_parallel_streams())
+                .count();
         }
+        workers.run(
+            &mut jobs[..batch],
+            tasks,
+            |lane, job| {
+                let decoded = match job.mode {
+                    MODELED => lane
+                        .baseline
+                        .get_or_insert_with(|| modeled::compact_baseline(job.chunk.len()))
+                        .decode(&job.payload, &mut job.chunk),
+                    SSM_MODELED => lane
+                        .ssm(matching_weights.unwrap())
+                        .decode(&job.payload, &mut job.chunk),
+                    FAST_LZ_RANS => fast::decode(&job.payload, &mut job.chunk),
+                    FAST_V2_LZ_RANS => {
+                        let parallel = parallel && job.has_parallel_streams();
+                        lane.fast_v2_decoder
+                            .decode(&job.payload, &mut job.chunk, parallel)
+                    }
+                    FAST_SSM_MODELED => {
+                        let (baseline, fast_ssm) = lane.fast_ssm(matching_weights.unwrap());
+                        fast_ssm.decode(baseline, &job.payload, &mut job.chunk)
+                    }
+                    BATCH_SSM_MODELED if parallel && job.has_parallel_streams() => {
+                        modeled::decode_parallel(
+                            matching_weights.unwrap(),
+                            &job.payload,
+                            &mut job.chunk,
+                        )
+                    }
+                    BATCH_SSM_MODELED if independent_batch => modeled::decode_batch_independently(
+                        matching_weights.unwrap(),
+                        &job.payload,
+                        &mut job.chunk,
+                    ),
+                    BATCH_SSM_MODELED => modeled::BatchPipeline::new(
+                        batch_weights.as_ref().unwrap(),
+                        job.chunk.len(),
+                    )
+                    .decode(&job.payload, &mut job.chunk),
+                    _ => Ok(()),
+                };
+                job.result = decoded.and_then(|()| {
+                    if crc32c(&job.chunk) == job.raw_crc {
+                        Ok(())
+                    } else {
+                        Err(invalid("chunk CRC32C mismatch"))
+                    }
+                });
+            },
+            |job| {
+                std::mem::replace(&mut job.result, Ok(()))?;
+                total_len = add_length(total_len, job.chunk.len())?;
+                match job.mode {
+                    STORED => info.stored += 1,
+                    MODELED => info.baseline += 1,
+                    FAST_LZ_RANS | FAST_V2_LZ_RANS => info.fast += 1,
+                    _ => info.ssm += 1,
+                }
+                sha.update(&job.chunk);
+                output.write_all(&job.chunk)
+            },
+        )?;
         if stop? {
             verify_trailer(&mut input, total_len, sha)?;
             info.original = total_len;
@@ -610,8 +654,18 @@ fn decompress_inner(
     }
 }
 
-fn use_independent_batch() -> bool {
-    // the single-stream avx2 kernel can reuse one set of adaptive tables.
+// Single-stream NEON can share the initial predictor pass with the
+// baseline candidate. Decoding has no competing candidate to score.
+fn use_independent_encoder() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        return true;
+    }
+    use_independent_decoder()
+}
+
+fn use_independent_decoder() -> bool {
+    // The single-stream AVX2 kernel can reuse one set of adaptive tables.
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         return true;
@@ -633,6 +687,16 @@ struct DecodeJob {
     payload: Vec<u8>,
     chunk: Vec<u8>,
     result: io::Result<()>,
+}
+
+impl DecodeJob {
+    fn has_parallel_streams(&self) -> bool {
+        match self.mode {
+            BATCH_SSM_MODELED => self.chunk.len() >= PARALLEL_MIN,
+            FAST_V2_LZ_RANS => self.payload.len() >= 128 * 1024,
+            _ => false,
+        }
+    }
 }
 
 impl Default for DecodeJob {
@@ -741,6 +805,7 @@ impl Lane {
         raw: &[u8],
         options: Option<(SsmMode, &SsmWeights)>,
         batch_weights: Option<&BatchedSsmWeights>,
+        parallel: bool,
     ) -> (u8, Vec<u8>) {
         if options.is_none() {
             return modeled::encode_best_baseline(raw, raw.len().saturating_sub(1))
@@ -753,9 +818,13 @@ impl Lane {
                 return modeled::encode_best_baseline(raw, raw.len().saturating_sub(1))
                     .map_or_else(|| (STORED, Vec::new()), |payload| (MODELED, payload));
             }
-            let (baseline, batched) = match batch_weights {
-                Some(weights) => modeled::BatchPipeline::new(weights, raw.len()).encode(raw),
-                None => modeled::encode_batch_independently(weights, raw),
+            let (baseline, batched) = if parallel && raw.len() >= PARALLEL_MIN {
+                modeled::encode_parallel(weights, raw)
+            } else {
+                match batch_weights {
+                    Some(weights) => modeled::BatchPipeline::new(weights, raw.len()).encode(raw),
+                    None => modeled::encode_batch_independently(weights, raw),
+                }
             };
             return if let Some(baseline) = baseline {
                 (MODELED, baseline)
@@ -817,47 +886,82 @@ impl Lane {
 }
 
 impl Workers {
-    fn new(threads: usize) -> io::Result<Self> {
-        if threads == 1 {
-            return Ok(Self {
-                pool: None,
-                width: 1,
-                lanes: Vec::new(),
-            });
-        }
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .map_err(io::Error::other)?;
-        Ok(Self {
-            width: pool.current_num_threads(),
-            pool: Some(pool),
+    fn new(threads: usize) -> Self {
+        let width = if threads == 0 {
+            std::env::var("RAYON_NUM_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+        } else {
+            threads
+        };
+        Self {
+            pool: None,
+            width: width.min(rayon::max_num_threads()),
             lanes: Vec::new(),
-        })
+        }
     }
 
     fn width(&self) -> usize {
         self.width
     }
 
-    fn run<J: Send>(&mut self, jobs: &mut [J], work: impl Fn(&mut Lane, &mut J) + Sync) {
+    // A small input can finish before we have a full batch. Defer thread
+    // creation until we know how many chunks and independent streams exist.
+    fn run<J: Send>(
+        &mut self,
+        jobs: &mut [J],
+        tasks: usize,
+        work: impl Fn(&mut Lane, &mut J) + Sync,
+        mut consume: impl FnMut(&mut J) -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.lanes.len() < jobs.len() {
             self.lanes.resize_with(jobs.len(), Lane::default);
         }
         let lanes = &mut self.lanes[..jobs.len()];
-        match &self.pool {
-            None => {
-                for (lane, job) in lanes.iter_mut().zip(jobs) {
-                    work(lane, job);
-                }
+        let width = self.width.min(tasks);
+        if width <= 1 {
+            for (lane, job) in lanes.iter_mut().zip(jobs) {
+                work(lane, job);
+                consume(job)?;
             }
-            Some(pool) => pool.install(|| {
-                lanes
-                    .par_iter_mut()
-                    .zip(jobs.par_iter_mut())
-                    .for_each(|(lane, job)| work(lane, job));
-            }),
+            return Ok(());
         }
+        let pool = match &self.pool {
+            Some(pool) => pool,
+            None => self.pool.insert(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(width)
+                    .build()
+                    .map_err(io::Error::other)?,
+            ),
+        };
+        // A single chunk may have several independent entropy streams.
+        if jobs.len() == 1 {
+            pool.install(|| work(&mut lanes[0], &mut jobs[0]));
+            return consume(&mut jobs[0]);
+        }
+        // Keep the file handles on the caller thread. While later chunks
+        // are running, earlier chunks can already be hashed and written.
+        // Each channel carries one borrow, never a copy of the payload.
+        pool.in_place_scope_fifo(|scope| {
+            let mut ready = Vec::with_capacity(jobs.len());
+            for (lane, job) in lanes.iter_mut().zip(jobs) {
+                let (send, recv) = std::sync::mpsc::sync_channel(1);
+                ready.push(recv);
+                let work = &work;
+                scope.spawn_fifo(move |_| {
+                    work(lane, job);
+                    // The consumer may already have returned an I/O error.
+                    let _ = send.send(job);
+                });
+            }
+            for recv in ready {
+                consume(recv.recv().map_err(io::Error::other)?)?;
+            }
+            Ok(())
+        })
     }
 }
 

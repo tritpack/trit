@@ -104,6 +104,14 @@ pub fn encode_bytes(input: &[u8], output: &mut Vec<u8>, scratch: &mut Vec<u8>) {
         return;
     }
 
+    // When each symbol gets exactly four slots, its renormalization
+    // threshold is LOWER. Each symbol emits exactly one byte, so adding a
+    // table and states cannot beat RAW. Avoid a full backward pass.
+    if num_symbols == ALPHABET && freqs == [TOTAL / ALPHABET as u32; ALPHABET] {
+        output.push(RAW);
+        output.extend_from_slice(input);
+        return;
+    }
     if 2 + num_symbols * 2 + STATE_BYTES < input.len() {
         let mark = output.len();
         output.extend_from_slice(&[RANS, (num_symbols - 1) as u8]);
@@ -223,12 +231,13 @@ fn decode_symbol(
 
 #[inline]
 fn renorm_buffered(state: &mut u32, buffer: &mut u64) -> usize {
-    // a normalized state contributes at least lower / total, so two bytes suffice.
+    // At most two bytes per symbol. Read the next bytes at the top
+    // of a big-endian word so the compiler need not swap each pair.
     let count = usize::from(*state < LOWER) + usize::from(*state < (LOWER >> 8));
     let bits = count * 8;
-    let next = u32::from((*buffer as u16).swap_bytes()) >> (16 - bits);
+    let next = (*buffer >> 48) as u32 >> (16 - bits);
     *state = (*state << bits) | next;
-    *buffer >>= bits;
+    *buffer <<= bits;
     count
 }
 
@@ -243,17 +252,17 @@ fn decode_rans(mut bytes: &[u8], len: usize, output: &mut Vec<u8>) -> Result<(),
     if !states.iter().all(|state| (LOWER..UPPER).contains(state)) {
         return Err(Error::Corrupt);
     }
-    output.reserve(len);
-    let (groups, tail) = (len / 4, len % 4);
+    output.resize(len, 0);
+    let (groups, tail) = output.as_chunks_mut::<4>();
     let [a, b, c, d] = &mut states;
-    for _ in 0..groups {
+    for group in groups {
         let (w, x, y, z);
         if let Some(word) = bytes.first_chunk::<8>() {
             w = decode_entry(a, &table);
             x = decode_entry(b, &table);
             y = decode_entry(c, &table);
             z = decode_entry(d, &table);
-            let mut buffer = u64::from_le_bytes(*word);
+            let mut buffer = u64::from_be_bytes(*word);
             let consumed = renorm_buffered(a, &mut buffer)
                 + renorm_buffered(b, &mut buffer)
                 + renorm_buffered(c, &mut buffer)
@@ -265,10 +274,10 @@ fn decode_rans(mut bytes: &[u8], len: usize, output: &mut Vec<u8>) -> Result<(),
             y = decode_symbol(c, &table, &mut bytes)?;
             z = decode_symbol(d, &table, &mut bytes)?;
         }
-        output.extend_from_slice(&[w, x, y, z]);
+        *group = [w, x, y, z];
     }
-    for state in &mut states[..tail] {
-        output.push(decode_symbol(state, &table, &mut bytes)?);
+    for (state, out) in states.iter_mut().zip(tail) {
+        *out = decode_symbol(state, &table, &mut bytes)?;
     }
     if states != [LOWER; 4] || !bytes.is_empty() {
         return Err(Error::Corrupt);
@@ -360,6 +369,37 @@ mod tests {
                     decode_bytes(&payload[..payload.len() - 1], sample.len(), &mut decoded)
                         .is_err()
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod normalization_tests {
+    use super::*;
+    #[test]
+    fn uniform_alphabet_skips_the_reverse_pass() {
+        let raw: Vec<u8> = (0..=255).cycle().take(16384).collect();
+        let mut scratch = Vec::new();
+        let mut output = vec![42];
+        encode_bytes(&raw, &mut output, &mut scratch);
+        assert!(scratch.is_empty());
+        assert_eq!(&output[..2], &[42, RAW]);
+        assert_eq!(&output[2..], raw);
+    }
+    #[test]
+    fn buffered_renormalization_matches_scalar_for_all_widths() {
+        let input = [0x31, 0x93, 0x41, 0x07, 0x11, 0xfe, 0x1a, 0xff];
+        for mut pattern in 0..81 {
+            let mut packed = u64::from_be_bytes(input);
+            let mut rest = input.as_slice();
+            for _ in 0..4 {
+                let mut value = [LOWER, LOWER - 1, LOWER / 256 - 1][pattern % 3];
+                pattern /= 3;
+                let before = rest.len();
+                let expected = decode_renorm(value, &mut rest).unwrap();
+                let used = renorm_buffered(&mut value, &mut packed);
+                assert_eq!((value, used), (expected, before - rest.len()));
             }
         }
     }

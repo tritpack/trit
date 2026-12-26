@@ -1,6 +1,8 @@
 # Local comparison
 
-The two builds are commit `bc1d778` and this branch, compiled with Rust 1.99.1
+For the latest branch results see [the speed comparison](SPEED.md).
+
+The two builds are commit `bc1d778` and commit `e2b1edb`, compiled with Rust 1.99.1
 using the locked release profile on arm64 macOS 27.2. Results cover specific
 workloads. These are separate from the published Canterbury measurements.
 

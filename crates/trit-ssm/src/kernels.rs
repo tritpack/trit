@@ -1,4 +1,4 @@
-//! Runtime-dispatched integer kernels. Unsafe code is confined to AVX2
+//! Runtime-dispatched integer kernels. Unsafe code is confined to AVX2 and NEON
 //! intrinsics over checked slices; the portable paths remain the references.
 
 #[derive(Clone, Copy)]
@@ -7,6 +7,71 @@ pub(crate) struct Head {
     pub dt: i64,
     pub skip: i16,
 }
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+mod arm {
+    use super::Head;
+    use crate::qmath::{SAT30_MAX, rshr, sat16};
+    use std::arch::aarch64::*;
+
+    // vqrdmulh rounds a Q31 product exactly as rshr does. Use two
+    // negative factors so even the inactive batch decay (1 << 15)
+    // is representable after converting to Q31. States stay in ±2^30.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(crate) fn update(
+        old: int32x4_t,
+        neg_decay: int32x4_t,
+        dx: int32x4_t,
+        b: int32x4_t,
+    ) -> int32x4_t {
+        let decay = vqrdmulhq_s32(vnegq_s32(old), neg_decay);
+        // |dx| <= 32768 and |b| <= 32768. Active decay is strictly
+        // smaller than 2^30. Inactive lanes have dx=0.
+        let next = vmlaq_s32(decay, dx, b);
+        vmaxq_s32(
+            vdupq_n_s32(-SAT30_MAX),
+            vminq_s32(vdupq_n_s32(SAT30_MAX), next),
+        )
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) fn head(
+        s: &mut [i32],
+        xs: &[i16],
+        b: &[i16; 16],
+        c: &[i16; 16],
+        params: Head,
+        y: &mut [i16],
+    ) {
+        let neg_decay = vdupq_n_s32(-(params.a as i32) << 16);
+        // SAFETY: every load and store touches exactly one fixed-size
+        // four-element array. The dispatcher checks NEON and the dx bound.
+        unsafe {
+            let b = b.as_chunks::<4>().0;
+            let c = c.as_chunks::<4>().0;
+            let bs = std::array::from_fn::<_, 4, _>(|i| vmovl_s16(vld1_s16(b[i].as_ptr())));
+            let cs = std::array::from_fn::<_, 4, _>(|i| vmovl_s16(vld1_s16(c[i].as_ptr())));
+            for ((row, &x), out) in s.as_chunks_mut::<16>().0.iter_mut().zip(xs).zip(y) {
+                let dx = vdupq_n_s32(rshr(params.dt * i64::from(x), 12) as i32);
+                let mut lo = vdupq_n_s64(0);
+                let mut hi = lo;
+                for (i, group) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let next = update(vld1q_s32(group.as_ptr()), neg_decay, dx, bs[i]);
+                    vst1q_s32(group.as_mut_ptr(), next);
+                    lo = vmlal_s32(lo, vget_low_s32(next), vget_low_s32(cs[i]));
+                    hi = vmlal_high_s32(hi, next, cs[i]);
+                }
+                let acc = vaddvq_s64(vaddq_s64(lo, hi));
+                *out = sat16(rshr(acc, 16) + rshr(i64::from(params.skip) * i64::from(x), 12));
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) use arm::update as neon_update;
 
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
@@ -341,8 +406,29 @@ pub(crate) fn order1(counts: &[u16; 256], dist: &mut [u16; 256], m: u64, best: u
         }
         return true;
     }
-    let _ = (counts, dist, m, best);
-    false
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Use ceil(65280 * 2^32 / total). The rounding error is strictly
+        // below count / 2^32 < 1 / total, so the floor is exact. Break
+        // the product into 16-bit digits for widening vector multiplies.
+        let scale = m.div_ceil(4);
+        let lo = scale as u16;
+        let mid = (scale >> 16) as u16;
+        let hi = (scale >> 32) as u16;
+        for (freq, &c) in dist.iter_mut().zip(counts) {
+            let carry = (u32::from(c) * u32::from(lo)) >> 16;
+            let high = (u32::from(c) * u32::from(mid) + carry) >> 16;
+            *freq = 1 + c * hi + high as u16;
+        }
+        let sum: u32 = dist.iter().map(|&v| u32::from(v)).sum();
+        dist[best] += (65536 - sum) as u16;
+        true
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (counts, dist, m, best);
+        false
+    }
 }
 
 pub(crate) fn matvec(w: &[i16], u: &[i16], y: &mut [i16], m: u16, s: u8) -> bool {
@@ -418,6 +504,20 @@ pub(crate) fn head(
         #[allow(unsafe_code)]
         unsafe {
             x86::head(s, xs, b, c, params, y);
+        }
+        return true;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon")
+        && (params.dt <= 4096
+            || xs
+                .iter()
+                .all(|&x| crate::qmath::rshr(params.dt * i64::from(x), 12).unsigned_abs() <= 32768))
+    {
+        // SAFETY: the CPU supports NEON and all inputs produce bounded dx.
+        #[allow(unsafe_code)]
+        unsafe {
+            arm::head(s, xs, b, c, params, y);
         }
         return true;
     }

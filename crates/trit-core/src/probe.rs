@@ -89,9 +89,12 @@ mod tests {
         let weights = fast_weights().unwrap();
         let mut lane = Lane::default();
         let raw = random_prefix();
-        let fallback = lane.encode(&raw, None, None);
+        let fallback = lane.encode(&raw, None, None, false);
         for mode in [SsmMode::Full, SsmMode::Fast, SsmMode::Batch] {
-            assert_eq!(lane.encode(&raw, Some((mode, weights)), None), fallback);
+            assert_eq!(
+                lane.encode(&raw, Some((mode, weights)), None, false),
+                fallback
+            );
         }
         assert!(lane.ssm.is_none());
         assert!(lane.fast_ssm.is_none());

@@ -1,5 +1,6 @@
 //! byte lz77 with repeat offsets and 10-bit rans streams
 
+use rayon::prelude::*;
 use std::io;
 
 use trit_rans::fast_rans::{decode_bytes, encode_bytes};
@@ -281,7 +282,12 @@ pub(crate) struct Decoder {
 }
 
 impl Decoder {
-    pub(crate) fn decode(&mut self, payload: &[u8], raw: &mut [u8]) -> io::Result<()> {
+    pub(crate) fn decode(
+        &mut self,
+        payload: &[u8],
+        raw: &mut [u8],
+        parallel: bool,
+    ) -> io::Result<()> {
         let (header, mut payload) = payload
             .split_first_chunk::<HEADER_LEN>()
             .ok_or_else(|| invalid("truncated fast chunk header"))?;
@@ -311,18 +317,27 @@ impl Decoder {
             return Err(invalid("invalid fast chunk stream lengths"));
         }
         let [lit, ll, ml, of, extra] = streams;
-        for (stream, len, buffer) in [
+        let streams = [
             (lit, literals_len, &mut self.literals),
             (ll, num_sequences, &mut self.ll_codes),
             (ml, num_sequences, &mut self.ml_codes),
             (of, num_sequences, &mut self.of_codes),
-        ] {
+        ];
+        let decode = |(stream, len, buffer): (&[u8], usize, &mut Vec<u8>)| {
             decode_bytes(stream, len, buffer).map_err(|error| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("invalid fast v2 chunk entropy stream: {error}"),
                 )
-            })?;
+            })
+        };
+        if parallel {
+            let results: Vec<_> = streams.into_par_iter().map(decode).collect();
+            for result in results {
+                result?;
+            }
+        } else {
+            streams.into_iter().try_for_each(decode)?;
         }
         let mut bits = BitReader::new(extra);
         let mut literals = self.literals.as_slice();
@@ -353,6 +368,21 @@ impl Decoder {
             let src = end
                 .checked_sub(offset)
                 .ok_or_else(|| invalid("invalid fast chunk match offset"))?;
+            // The common case has few literals and a short, distant
+            // match. Copy fixed words into the still-unwritten suffix.
+            // Every speculative byte is overwritten before it is read.
+            if lit_len <= 8
+                && match_len <= 16
+                && offset >= 16
+                && end + 16 <= raw.len()
+                && let Some(word) = literals.first_chunk::<8>()
+            {
+                raw[dst..dst + 8].copy_from_slice(word);
+                literals = &literals[lit_len..];
+                raw.copy_within(src..src + 16, end);
+                dst = end + match_len;
+                continue;
+            }
             if lit_len != 0 {
                 let (prefix, rest) = literals
                     .split_at_checked(lit_len)
@@ -445,11 +475,11 @@ mod tests {
 
         let mut decoder = Decoder::default();
         let mut raw = [0; 26];
-        decoder.decode(&payload, &mut raw).unwrap();
+        decoder.decode(&payload, &mut raw, false).unwrap();
         assert_eq!(&raw, b"abcdefghabchabghabchhabgha");
 
         *payload.last_mut().unwrap() |= 0x80;
-        let error = decoder.decode(&payload, &mut raw).unwrap_err();
+        let error = decoder.decode(&payload, &mut raw, false).unwrap_err();
         assert_eq!(error.to_string(), "unused fast chunk extra bits");
     }
 }

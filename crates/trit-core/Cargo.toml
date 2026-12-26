@@ -19,3 +19,7 @@ proptest = "1"
 
 [lints]
 workspace = true
+
+# RustCrypto 0.10 gates runtime ARM SHA-256 detection behind this feature.
+[target.'cfg(all(target_arch = "aarch64", target_endian = "little", any(target_os = "linux", target_os = "macos")))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }

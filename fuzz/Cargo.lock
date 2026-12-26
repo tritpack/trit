@@ -254,6 +254,16 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
+ "sha2-asm",
+]
+
+[[package]]
+name = "sha2-asm"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b845214d6175804686b2bd482bcffe96651bb2d1200742b712003504a2dac1ab"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -277,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "trit-core"
-version = "0.1.0"
+version = "1.5.0"
 dependencies = [
  "crc32c",
  "rayon",
@@ -301,18 +311,18 @@ dependencies = [
 
 [[package]]
 name = "trit-lz"
-version = "0.1.0"
+version = "1.5.0"
 dependencies = [
  "trit-ssm",
 ]
 
 [[package]]
 name = "trit-rans"
-version = "0.1.0"
+version = "1.5.0"
 
 [[package]]
 name = "trit-ssm"
-version = "0.1.0"
+version = "1.5.0"
 dependencies = [
  "sha2",
 ]
