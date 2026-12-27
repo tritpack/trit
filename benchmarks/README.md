@@ -1,6 +1,6 @@
 # Local comparison
 
-For the latest branch results see [the speed comparison](SPEED.md).
+See [fast mode in v1.7](V17.md) and [the v1.6 speed comparison](SPEED.md).
 
 The two builds are commit `bc1d778` and commit `e2b1edb`, compiled with Rust 1.99.1
 using the locked release profile on arm64 macOS 27.2. Results cover specific

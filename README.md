@@ -138,6 +138,10 @@ archive format versions are independent. See [FORMAT.md](FORMAT.md).
 
 ## Measurements
 
+[Fast mode in v1.7](benchmarks/V17.md) compares the integrated build with
+v1.6 main, the previous improvements branch and the pipelined v1.7 writer.
+It includes round-trip checks, measured throughput and reproduction commands.
+
 [Apple Silicon speed comparison](benchmarks/SPEED.md) compares two v1.6
 builds (`e2b1edb` and `7643ede`) with Zstd, with file I/O and startup included.
 
