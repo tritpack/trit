@@ -1,6 +1,6 @@
 # Apple Silicon speed comparison
 
-The updated default more than doubled throughput in both directions on
+The v1.6 default in `7643ede` more than doubled throughput in both directions on
 16 MiB of generated logs and JSONL. It also kept every compared Trit archive
 byte-identical to the previous branch build. Results are specific to these
 files and this machine. Small margins can change with machine load.
@@ -47,15 +47,17 @@ from 47.14 to 33.02 MiB. Try `--best --threads 4` when more memory is available.
 
 The comparison uses macOS 27.2 arm64, Rust 1.99.1, the release LTO profile,
 Zstd 1.5.7 and the previous local commit `e2b1edb`. The two builds share the
-same package version. Run from this commit in the local repository, with
+same package version. Run from the root of this checkout in the local repository, with
 Python 3.9 or newer, Git, Zstd and Rust installed. The script also works on
 Linux. The table above measures only Apple Silicon.
 
 ```sh
 D=$(mktemp -d)
-git archive HEAD^ | tar -xf - -C "$D"
+git archive e2b1edb | tar -xf - -C "$D"
 cargo build --locked --release -p trit-cli --manifest-path "$D/Cargo.toml" --target-dir "$D/build"
-cargo build --locked --release -p trit-cli --target-dir "$D/new"
+mkdir "$D/updated"
+git archive 7643ede | tar -xf - -C "$D/updated"
+cargo build --locked --release -p trit-cli --manifest-path "$D/updated/Cargo.toml" --target-dir "$D/new"
 python3 benchmarks/speed.py --tree "$D" --before "$D/build/release/trit" \
   --after "$D/new/release/trit" --runs 7 > "$D/speed.csv"
 ```
