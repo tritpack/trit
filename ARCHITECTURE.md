@@ -159,7 +159,11 @@ streams concurrently before replaying the LZ77 matches. CRC32C is checked
 after reconstruction. Thread counts never change the archive layout.
 
 The v1.6 compatibility writer and older formats use ring's SHA-256 backend.
-The v1.7 writer computes BLAKE3 over the same uncompressed bytes.
+The v1.7 reader and writer compute BLAKE3 over the same uncompressed bytes.
+If a pool of at least three workers already exists, chunks of at least
+512 KiB use BLAKE3’s parallel update in that pool. Smaller chunks and
+single-threaded runs use the serial update. Chunks enter the digest in
+file order in both cases.
 The NEON model kernel converts decay from Q15 to Q31 and uses a rounded
 doubling multiply-high. The narrow path requires an absolute input update
 of at most 32,768. Larger values use wide arithmetic. NEON encoding can

@@ -3,7 +3,7 @@
 use rayon::prelude::*;
 use std::io;
 
-use trit_rans::fast_rans::{decode_bytes, encode_bytes};
+use trit_rans::fast_rans::{decode_bytes, encode_bytes, try_encode_bytes};
 
 use crate::{
     fast::{BitReader, BitWriter, encode_length, match_tail},
@@ -30,9 +30,24 @@ pub(crate) struct Encoder {
 }
 
 impl Encoder {
+    // Empty output means the caller should store the original chunk.
     pub(crate) fn encode<const DENSE: bool>(&mut self, raw: &[u8], output: &mut Vec<u8>) {
         self.parse::<DENSE>(raw);
         output.clear();
+        // Without matches the source itself is the literal stream. If it
+        // needs raw coding, even the stream alone exceeds the frame budget.
+        // Leave both the literal scratch and the output payload unallocated.
+        if self.ll_codes.is_empty() {
+            output.resize(HEADER_LEN, 0);
+            if !try_encode_bytes(raw, output, &mut self.entropy_scratch) {
+                output.clear();
+                return;
+            }
+            put_word(output, 1, raw.len());
+            let len = output.len() - HEADER_LEN;
+            put_word(output, 2, len);
+            return;
+        }
         output.resize(HEADER_LEN, 0);
         put_word(output, 0, self.ll_codes.len());
         put_word(output, 1, self.literals.len());
@@ -158,7 +173,9 @@ impl Encoder {
             no_match = 0;
         }
         bits.finish();
-        self.literals.extend_from_slice(&raw[anchor..]);
+        if anchor != 0 {
+            self.literals.extend_from_slice(&raw[anchor..]);
+        }
     }
 }
 
@@ -437,6 +454,30 @@ fn copy_match(raw: &mut [u8], src: usize, dst: usize, len: usize, offset: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_match_parse_borrows_literals_and_discards_raw_candidates() {
+        let mut encoder = Encoder::default();
+        let mut output = Vec::new();
+        // Every triple is unique, but a 128-symbol alphabet can still compress.
+        let raw: Vec<u8> = (0..64)
+            .flat_map(|i| (64..128).flat_map(move |j| [i, j]))
+            .collect();
+        encoder.encode::<false>(&raw, &mut output);
+        assert!(encoder.ll_codes.is_empty());
+        assert_eq!(encoder.literals.capacity(), 0);
+        assert!(!output.is_empty() && output.len() < raw.len());
+        let mut decoded = vec![0; raw.len()];
+        Decoder::default()
+            .decode(&output, &mut decoded, false)
+            .unwrap();
+        assert_eq!(decoded, raw);
+        // Reusing a buffer must discard the preceding compressed payload.
+        let uniform: Vec<u8> = (0..=255).collect();
+        encoder.encode::<true>(&uniform, &mut output);
+        assert!(output.is_empty());
+        assert_eq!(encoder.literals.capacity(), 0);
+    }
 
     #[test]
     fn nonoverlapping_match_copies_exactly_to_the_end_of_the_chunk() {

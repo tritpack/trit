@@ -95,22 +95,29 @@ impl EncodeRange {
 
 /// appends one encoded stream to `output`, reusing `scratch` for renormalization.
 pub fn encode_bytes(input: &[u8], output: &mut Vec<u8>, scratch: &mut Vec<u8>) {
+    if !try_encode_bytes(input, output, scratch) {
+        output.push(RAW);
+        output.extend_from_slice(input);
+    }
+}
+
+/// Append the encoded stream unless it would use the raw representation.
+/// On false, `output` is unchanged and the caller can keep the input in place.
+pub fn try_encode_bytes(input: &[u8], output: &mut Vec<u8>, scratch: &mut Vec<u8>) -> bool {
     if input.is_empty() {
-        return;
+        return true;
     }
     let (freqs, num_symbols) = normalize(input);
     if num_symbols == 1 {
         output.extend_from_slice(&[CONSTANT, input[0]]);
-        return;
+        return true;
     }
 
     // When each symbol gets exactly four slots, its renormalization
     // threshold is LOWER. Each symbol emits exactly one byte, so adding a
     // table and states cannot beat RAW. Avoid a full backward pass.
     if num_symbols == ALPHABET && freqs == [TOTAL / ALPHABET as u32; ALPHABET] {
-        output.push(RAW);
-        output.extend_from_slice(input);
-        return;
+        return false;
     }
     if 2 + num_symbols * 2 + STATE_BYTES < input.len() {
         let mark = output.len();
@@ -157,13 +164,12 @@ pub fn encode_bytes(input: &[u8], output: &mut Vec<u8>, scratch: &mut Vec<u8>) {
                     output.extend_from_slice(&state.to_le_bytes());
                 }
                 output.extend_from_slice(&scratch[cursor..end]);
-                return;
+                return true;
             }
         }
         output.truncate(mark);
     }
-    output.push(RAW);
-    output.extend_from_slice(input);
+    false
 }
 
 fn read_byte(bytes: &mut &[u8]) -> Result<u8, Error> {
@@ -403,6 +409,19 @@ mod tests {
 #[cfg(test)]
 mod normalization_tests {
     use super::*;
+    #[test]
+    fn declining_raw_leaves_the_prefix_intact() {
+        let mut output = vec![9, 8, 7];
+        let mut scratch = Vec::new();
+        let uniform: Vec<u8> = (0..=255).cycle().take(65536).collect();
+        for bytes in [&uniform[..], b"abc", &uniform[..1000]] {
+            assert!(!try_encode_bytes(bytes, &mut output, &mut scratch));
+            assert_eq!(output, [9, 8, 7]);
+        }
+        assert!(try_encode_bytes(b"aaaa", &mut output, &mut scratch));
+        assert_eq!(output, [9, 8, 7, CONSTANT, b'a']);
+    }
+
     #[test]
     fn uniform_alphabet_skips_the_reverse_pass() {
         let raw: Vec<u8> = (0..=255).cycle().take(16384).collect();

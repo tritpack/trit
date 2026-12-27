@@ -74,7 +74,16 @@ def compare(args, writer, name, data, mode, workers):
         builds.append(("zstd-3" if mode == "fast" else "zstd-19", args.zstd))
     results = {label: [] for label, _ in builds}
     sizes = {}
-    reference = None
+    references = {}
+    if args.v16_before and mode == "fast":
+        # Compare the old binary with the new compatibility writer outside
+        # the timed section. The default v1.7 header and trailer differ.
+        references["before"] = subprocess.check_output(
+            [args.after, "--compat", "--threads", str(workers), "-c", "-", "-"],
+            input=data,
+        )
+        if references["before"][4:8] != bytes([1, 6, 0, 16]):
+            raise ValueError("expected a v1.6 compatibility archive")
     with tempfile.TemporaryDirectory() as work:
         source = Path(work) / "input"
         source.write_bytes(data)
@@ -87,14 +96,16 @@ def compare(args, writer, name, data, mode, workers):
                         binary, zstd, mode, workers, data, source, Path(tmp)
                     )
                 if not zstd:
-                    if reference is None:
-                        reference = archive
-                    elif reference != archive:
+                    key = label if args.v16_before and mode == "fast" else "shared"
+                    if references.setdefault(key, archive) != archive:
                         raise ValueError(f"Trit archive changed for {name} {mode} {workers}")
                 sizes[label] = len(archive)
                 if run:
                     results[label].append(metrics)
             builds = builds[1:] + builds[:1]
+    if args.v16_before and mode == "fast":
+        if references["after"][4:8] != bytes([1, 7, 0, 32]) or sizes["before"] != sizes["after"]:
+            raise ValueError(f"expected same-size v1.7 output for {name} {workers}")
     for label, samples in results.items():
         enc, dec, em, dm = zip(*samples)
         mb = len(data) / 1e6
@@ -111,6 +122,9 @@ def main():
     parser.add_argument("--tree", required=True, type=Path)
     parser.add_argument("--zstd", default="zstd")
     parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--fast-only", action="store_true", help="measure everyday mode only")
+    parser.add_argument("--v16-before", action="store_true",
+                        help="compare v1.6 with v1.7 and verify --compat against v1.6")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
@@ -118,6 +132,8 @@ def main():
     writer.writerow("sample mode threads build runs bytes compressed encode_MB_s decode_MB_s encode_MiB decode_MiB".split())
     for name, data, modes in inputs(args.tree):
         for mode in modes:
+            if args.fast_only and mode != "fast":
+                continue
             for workers in {"fast": (1, 0), "baseline": (1,), "best": (1, 4)}[mode]:
                 compare(args, writer, name, data, mode, workers)
 

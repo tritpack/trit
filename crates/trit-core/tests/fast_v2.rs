@@ -336,3 +336,20 @@ fn large_entropy_streams_decode_identically() {
         assert_eq!(decoded, raw);
     }
 }
+
+#[test]
+fn v17_parallel_digest_matches_serial_across_full_and_partial_chunks() {
+    let size = 1 << 19;
+    let mut raw = fixtures::seeded_bytes(size);
+    raw.extend(vec![b'x'; size]);
+    raw.extend(fixtures::seeded_bytes(size + 73));
+    let mut serial = Vec::new();
+    compress_default_with_threads(&raw[..], &mut serial, 19, 1).unwrap();
+    assert!(serial.ends_with(blake3::hash(&raw).as_bytes()));
+    let mut parallel = Vec::new();
+    compress_default_with_threads(&raw[..], &mut parallel, 19, 4).unwrap();
+    assert_eq!(parallel, serial);
+    let mut decoded = Vec::new();
+    decompress_with_threads(&parallel[..], &mut decoded, 4).unwrap();
+    assert_eq!(decoded, raw);
+}

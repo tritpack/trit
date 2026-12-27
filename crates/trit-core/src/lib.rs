@@ -50,10 +50,9 @@ const FAST_LZ_RANS: u8 = 3;
 const FAST_SSM_MODELED: u8 = 4;
 const BATCH_SSM_MODELED: u8 = 5;
 const FAST_V2_LZ_RANS: u8 = 6;
-const PARALLEL_MIN: usize = 64 * 1024;
-
 const FAST_V2_BLAKE3_LZ_RANS: u8 = 7;
 const END: u8 = 0xff;
+const PARALLEL_MIN: usize = 64 * 1024;
 
 #[derive(Clone, Copy)]
 enum SsmMode {
@@ -250,11 +249,21 @@ impl TrailerDigest {
         }
     }
 
-    fn update(&mut self, raw: &[u8]) {
+    fn update(&mut self, raw: &[u8], pool: Option<&rayon::ThreadPool>) {
         match self {
             Self::Sha256(hash) => hash.update(raw),
             Self::Blake3(hash) => {
-                hash.update(raw);
+                // Keep hashing within the worker limit. Small inputs and
+                // single-threaded streams avoid the scheduling round trip.
+                if let Some(pool) =
+                    pool.filter(|p| p.current_num_threads() >= 3 && raw.len() >= 512 * 1024)
+                {
+                    pool.install(|| {
+                        hash.update_rayon(raw);
+                    });
+                } else {
+                    hash.update(raw);
+                }
             }
         }
     }
@@ -321,10 +330,10 @@ fn compress_lz(
     let mut write = |job: &LzJob| {
         let raw_len = job.frame.raw.len();
         total_len = add_length(total_len, raw_len)?;
-        digest.update(&job.frame.raw);
+        digest.update(&job.frame.raw, workers.as_ref());
         job.frame.write(&mut output)
     };
-    if let Some(pool) = workers {
+    if let Some(pool) = &workers {
         pool.in_place_scope_fifo(|scope| {
             let mut pending = VecDeque::new();
             let submit = |mut job: LzJob| {
@@ -411,13 +420,15 @@ impl LzJob {
                 encoder.encode::<false>(&job.raw, &mut job.encoded);
                 if dense {
                     encoder.encode::<true>(&job.raw, &mut self.alternate);
-                    if self.alternate.len() < job.encoded.len() {
+                    if !self.alternate.is_empty()
+                        && (job.encoded.is_empty() || self.alternate.len() < job.encoded.len())
+                    {
                         std::mem::swap(&mut job.encoded, &mut self.alternate);
                     }
                 }
             }
         }
-        job.mode = if job.encoded.len() < job.raw.len() {
+        job.mode = if !job.encoded.is_empty() && job.encoded.len() < job.raw.len() {
             mode.frame()
         } else {
             STORED
@@ -486,9 +497,9 @@ fn compress_inner(
                 (job.mode, job.encoded) =
                     lane.encode(&job.raw, ssm, batch_weights.as_ref(), parallel);
             },
-            |job| {
+            |job, _| {
                 total_len = add_length(total_len, job.raw.len())?;
-                digest.update(&job.raw);
+                digest.update(&job.raw, None);
                 Ok(())
             },
         )?;
@@ -733,7 +744,7 @@ fn decompress_inner(
                     }
                 });
             },
-            |job| {
+            |job, pool| {
                 std::mem::replace(&mut job.result, Ok(()))?;
                 total_len = add_length(total_len, job.chunk.len())?;
                 match job.mode {
@@ -742,7 +753,7 @@ fn decompress_inner(
                     FAST_LZ_RANS | FAST_V2_LZ_RANS | FAST_V2_BLAKE3_LZ_RANS => info.fast += 1,
                     _ => info.ssm += 1,
                 }
-                digest.update(&job.chunk);
+                digest.update(&job.chunk, pool);
                 output.write_all(&job.chunk)
             },
         )?;
@@ -1024,7 +1035,7 @@ impl Workers {
         jobs: &mut [J],
         tasks: usize,
         work: impl Fn(&mut Lane, &mut J) + Sync,
-        mut consume: impl FnMut(&mut J) -> io::Result<()>,
+        mut consume: impl FnMut(&mut J, Option<&rayon::ThreadPool>) -> io::Result<()>,
     ) -> io::Result<()> {
         if self.lanes.len() < jobs.len() {
             self.lanes.resize_with(jobs.len(), Lane::default);
@@ -1034,7 +1045,7 @@ impl Workers {
         if width <= 1 {
             for (lane, job) in lanes.iter_mut().zip(jobs) {
                 work(lane, job);
-                consume(job)?;
+                consume(job, None)?;
             }
             return Ok(());
         }
@@ -1050,7 +1061,7 @@ impl Workers {
         // A single chunk may have several independent entropy streams.
         if jobs.len() == 1 {
             pool.install(|| work(&mut lanes[0], &mut jobs[0]));
-            return consume(&mut jobs[0]);
+            return consume(&mut jobs[0], Some(pool));
         }
         // Keep the file handles on the caller thread. While later chunks
         // are running, earlier chunks can already be hashed and written.
@@ -1068,7 +1079,7 @@ impl Workers {
                 });
             }
             for recv in ready {
-                consume(recv.recv().map_err(io::Error::other)?)?;
+                consume(recv.recv().map_err(io::Error::other)?, Some(pool))?;
             }
             Ok(())
         })
