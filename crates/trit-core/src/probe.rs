@@ -5,6 +5,17 @@ pub(crate) fn likely_incompressible(raw: &[u8]) -> bool {
         return false;
     };
 
+    if !noisy(prefix) {
+        return false;
+    }
+    if raw.len() <= SAMPLE_LEN {
+        return true;
+    }
+    let last = raw.len() - SAMPLE_LEN;
+    noisy(&raw[last / 2..last / 2 + SAMPLE_LEN]) && noisy(&raw[last..])
+}
+
+fn noisy(prefix: &[u8]) -> bool {
     let mut counts = [0u32; 256];
     for &byte in prefix {
         counts[usize::from(byte)] += 1;
@@ -51,6 +62,16 @@ mod tests {
     }
 
     #[test]
+    fn detects_structure_beyond_the_prefix() {
+        let noise = random_prefix();
+        let data = [&noise[..], &[0; SAMPLE_LEN], &noise[..]].concat();
+        assert!(!likely_incompressible(&data));
+        assert!(!likely_incompressible(
+            &[&noise[..], &[0; SAMPLE_LEN]].concat()
+        ));
+    }
+
+    #[test]
     fn keeps_short_biased_and_repeated_inputs() {
         let random = random_prefix();
         assert!(likely_incompressible(&random));
@@ -68,9 +89,12 @@ mod tests {
         let weights = fast_weights().unwrap();
         let mut lane = Lane::default();
         let raw = random_prefix();
-        let fallback = lane.encode(&raw, None, None);
+        let fallback = lane.encode(&raw, None, None, false);
         for mode in [SsmMode::Full, SsmMode::Fast, SsmMode::Batch] {
-            assert_eq!(lane.encode(&raw, Some((mode, weights)), None), fallback);
+            assert_eq!(
+                lane.encode(&raw, Some((mode, weights)), None, false),
+                fallback
+            );
         }
         assert!(lane.ssm.is_none());
         assert!(lane.fast_ssm.is_none());

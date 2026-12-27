@@ -173,6 +173,23 @@ mod arm {
         unsafe {
             let a = vld1q_s32(a.as_ptr());
             let dx = vld1q_s32(dx.as_ptr());
+            if vmaxvq_u32(vreinterpretq_u32_s32(vabsq_s32(dx))) <= 32768 {
+                let neg_decay = vshlq_n_s32::<16>(vnegq_s32(a));
+                let mut lo = vdupq_n_s64(0);
+                let mut hi = lo;
+                for ((state, b), c) in s.iter_mut().zip(b).zip(c) {
+                    let prev = vld1q_s32(state.as_ptr());
+                    let b = vmovl_s16(vld1_s16(b.as_ptr()));
+                    let c = vmovl_s16(vld1_s16(c.as_ptr()));
+                    let next = crate::kernels::neon_update(prev, neg_decay, dx, b);
+                    vst1q_s32(state.as_mut_ptr(), next);
+                    lo = vmlal_s32(lo, vget_low_s32(next), vget_low_s32(c));
+                    hi = vmlal_high_s32(hi, next, c);
+                }
+                vst1q_s64(out.as_mut_ptr(), lo);
+                vst1q_s64(out.as_mut_ptr().add(2), hi);
+                return out;
+            }
             let max = vdupq_n_s64(i64::from(SAT30_MAX));
             let min = vdupq_n_s64(-i64::from(SAT30_MAX));
             let mut lo = vdupq_n_s64(0);

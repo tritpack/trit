@@ -350,3 +350,43 @@ fn mode_2_requires_matching_weights_flag_and_model() {
         assert_error(&corrupt, Some(&weights), reason);
     }
 }
+
+#[test]
+fn parallel_streams_preserve_uneven_lanes_and_check_each_state() {
+    use std::fmt::Write;
+    let mut records = String::new();
+    for i in 0..2500 {
+        writeln!(
+            records,
+            r#"{{"id":{i},"status":"ok","group":{},"message":"job complete"}}"#,
+            i % 37
+        )
+        .unwrap();
+    }
+    let raw = &records.as_bytes()[..(1 << 17) + 3];
+    let mut reference = Vec::new();
+    compress_best(raw, &mut reference, DEFAULT_CHUNK_LOG2, 1).unwrap();
+    assert_eq!(modes(&reference[HEADER_LEN..]), [5]);
+    for threads in [2, 4] {
+        let mut archive = Vec::new();
+        compress_best(raw, &mut archive, DEFAULT_CHUNK_LOG2, threads).unwrap();
+        assert_eq!(archive, reference);
+        let mut decoded = Vec::new();
+        decompress_with_bundled_weights(&archive[..], &mut decoded, threads, None).unwrap();
+        assert_eq!(decoded, raw);
+    }
+    let lengths = HEADER_LEN + 13;
+    let mut pos = lengths + 12;
+    for i in 0..4 {
+        let mut bad = reference.clone();
+        bad[pos..pos + 4].fill(0);
+        let mut output = Vec::new();
+        let err = decompress_with_bundled_weights(&bad[..], &mut output, 4, None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(output.is_empty());
+        if i < 3 {
+            let start = lengths + i * 4;
+            pos += u32::from_be_bytes(reference[start..start + 4].try_into().unwrap()) as usize;
+        }
+    }
+}

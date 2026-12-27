@@ -74,8 +74,12 @@ impl HashMatchModel {
 
     /// Clears chunk-local history and confidence while retaining allocations.
     pub fn reset(&mut self) {
+        // The table is zero-initialized. No entries are written before
+        // a full context is available, even after a partial byte.
+        if self.history.len() >= self.min_len {
+            self.table.fill(0);
+        }
         self.history.clear();
-        self.table.fill(0);
         self.suffix = 0;
         self.active = None;
         self.confidence.fill(INITIAL_CONFIDENCE);

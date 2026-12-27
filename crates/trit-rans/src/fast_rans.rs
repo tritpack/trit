@@ -95,15 +95,30 @@ impl EncodeRange {
 
 /// appends one encoded stream to `output`, reusing `scratch` for renormalization.
 pub fn encode_bytes(input: &[u8], output: &mut Vec<u8>, scratch: &mut Vec<u8>) {
+    if !try_encode_bytes(input, output, scratch) {
+        output.push(RAW);
+        output.extend_from_slice(input);
+    }
+}
+
+/// Append the encoded stream unless it would use the raw representation.
+/// On false, `output` is unchanged and the caller can keep the input in place.
+pub fn try_encode_bytes(input: &[u8], output: &mut Vec<u8>, scratch: &mut Vec<u8>) -> bool {
     if input.is_empty() {
-        return;
+        return true;
     }
     let (freqs, num_symbols) = normalize(input);
     if num_symbols == 1 {
         output.extend_from_slice(&[CONSTANT, input[0]]);
-        return;
+        return true;
     }
 
+    // When each symbol gets exactly four slots, its renormalization
+    // threshold is LOWER. Each symbol emits exactly one byte, so adding a
+    // table and states cannot beat RAW. Avoid a full backward pass.
+    if num_symbols == ALPHABET && freqs == [TOTAL / ALPHABET as u32; ALPHABET] {
+        return false;
+    }
     if 2 + num_symbols * 2 + STATE_BYTES < input.len() {
         let mark = output.len();
         output.extend_from_slice(&[RANS, (num_symbols - 1) as u8]);
@@ -149,13 +164,12 @@ pub fn encode_bytes(input: &[u8], output: &mut Vec<u8>, scratch: &mut Vec<u8>) {
                     output.extend_from_slice(&state.to_le_bytes());
                 }
                 output.extend_from_slice(&scratch[cursor..end]);
-                return;
+                return true;
             }
         }
         output.truncate(mark);
     }
-    output.push(RAW);
-    output.extend_from_slice(input);
+    false
 }
 
 fn read_byte(bytes: &mut &[u8]) -> Result<u8, Error> {
@@ -223,12 +237,13 @@ fn decode_symbol(
 
 #[inline]
 fn renorm_buffered(state: &mut u32, buffer: &mut u64) -> usize {
-    // a normalized state contributes at least lower / total, so two bytes suffice.
+    // At most two bytes per symbol. Read the next bytes at the top
+    // of a big-endian word so the compiler need not swap each pair.
     let count = usize::from(*state < LOWER) + usize::from(*state < (LOWER >> 8));
     let bits = count * 8;
-    let next = u32::from((*buffer as u16).swap_bytes()) >> (16 - bits);
+    let next = (*buffer >> 48) as u32 >> (16 - bits);
     *state = (*state << bits) | next;
-    *buffer >>= bits;
+    *buffer <<= bits;
     count
 }
 
@@ -243,17 +258,17 @@ fn decode_rans(mut bytes: &[u8], len: usize, output: &mut Vec<u8>) -> Result<(),
     if !states.iter().all(|state| (LOWER..UPPER).contains(state)) {
         return Err(Error::Corrupt);
     }
-    output.reserve(len);
-    let (groups, tail) = (len / 4, len % 4);
+    output.resize(len, 0);
+    let (groups, tail) = output.as_chunks_mut::<4>();
     let [a, b, c, d] = &mut states;
-    for _ in 0..groups {
+    for group in groups {
         let (w, x, y, z);
         if let Some(word) = bytes.first_chunk::<8>() {
             w = decode_entry(a, &table);
             x = decode_entry(b, &table);
             y = decode_entry(c, &table);
             z = decode_entry(d, &table);
-            let mut buffer = u64::from_le_bytes(*word);
+            let mut buffer = u64::from_be_bytes(*word);
             let consumed = renorm_buffered(a, &mut buffer)
                 + renorm_buffered(b, &mut buffer)
                 + renorm_buffered(c, &mut buffer)
@@ -265,10 +280,10 @@ fn decode_rans(mut bytes: &[u8], len: usize, output: &mut Vec<u8>) -> Result<(),
             y = decode_symbol(c, &table, &mut bytes)?;
             z = decode_symbol(d, &table, &mut bytes)?;
         }
-        output.extend_from_slice(&[w, x, y, z]);
+        *group = [w, x, y, z];
     }
-    for state in &mut states[..tail] {
-        output.push(decode_symbol(state, &table, &mut bytes)?);
+    for (state, out) in states.iter_mut().zip(tail) {
+        *out = decode_symbol(state, &table, &mut bytes)?;
     }
     if states != [LOWER; 4] || !bytes.is_empty() {
         return Err(Error::Corrupt);
@@ -279,6 +294,15 @@ fn decode_rans(mut bytes: &[u8], len: usize, output: &mut Vec<u8>) -> Result<(),
 /// replaces the contents of `output` with exactly `len` decoded bytes.
 /// the output may be partially written on error.
 pub fn decode_bytes(payload: &[u8], len: usize, output: &mut Vec<u8>) -> Result<(), Error> {
+    if len != 0
+        && let Some((&RANS, bytes)) = payload.split_first()
+    {
+        let result = decode_rans(bytes, len, output);
+        if result.is_err() {
+            output.clear();
+        }
+        return result;
+    }
     output.clear();
     if len == 0 {
         return if payload.is_empty() {
@@ -305,7 +329,6 @@ pub fn decode_bytes(payload: &[u8], len: usize, output: &mut Vec<u8>) -> Result<
                 Ok(())
             }
         },
-        RANS => decode_rans(bytes, len, output),
         _ => Err(Error::Corrupt),
     }
 }
@@ -360,6 +383,68 @@ mod tests {
                     decode_bytes(&payload[..payload.len() - 1], sample.len(), &mut decoded)
                         .is_err()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn rans_decode_overwrites_reused_output_when_sizes_change() {
+        let mut output = Vec::new();
+        let mut encoded = Vec::new();
+        let mut scratch = Vec::new();
+        for len in [8193, 1026, 4099] {
+            let sample: Vec<_> = (0..len).map(|i| ((i + len) % 3) as u8).collect();
+            encoded.clear();
+            encode_bytes(&sample, &mut encoded, &mut scratch);
+            assert_eq!(encoded[0], RANS);
+            decode_bytes(&encoded, len, &mut output).unwrap();
+            assert_eq!(output, sample);
+            assert!(decode_bytes(&encoded[..encoded.len() - 1], len, &mut output).is_err());
+            assert!(output.is_empty());
+            decode_bytes(&encoded, len, &mut output).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod normalization_tests {
+    use super::*;
+    #[test]
+    fn declining_raw_leaves_the_prefix_intact() {
+        let mut output = vec![9, 8, 7];
+        let mut scratch = Vec::new();
+        let uniform: Vec<u8> = (0..=255).cycle().take(65536).collect();
+        for bytes in [&uniform[..], b"abc", &uniform[..1000]] {
+            assert!(!try_encode_bytes(bytes, &mut output, &mut scratch));
+            assert_eq!(output, [9, 8, 7]);
+        }
+        assert!(try_encode_bytes(b"aaaa", &mut output, &mut scratch));
+        assert_eq!(output, [9, 8, 7, CONSTANT, b'a']);
+    }
+
+    #[test]
+    fn uniform_alphabet_skips_the_reverse_pass() {
+        let raw: Vec<u8> = (0..=255).cycle().take(16384).collect();
+        let mut scratch = Vec::new();
+        let mut output = vec![42];
+        encode_bytes(&raw, &mut output, &mut scratch);
+        assert!(scratch.is_empty());
+        assert_eq!(&output[..2], &[42, RAW]);
+        assert_eq!(&output[2..], raw);
+    }
+    #[test]
+    fn buffered_renormalization_matches_scalar_for_all_widths() {
+        let input = [0x31, 0x93, 0x41, 0x07, 0x11, 0xfe, 0x1a, 0xff];
+        for mut pattern in 0..81 {
+            let mut packed = u64::from_be_bytes(input);
+            let mut rest = input.as_slice();
+            for _ in 0..4 {
+                let mut value = [LOWER, LOWER - 1, LOWER / 256 - 1][pattern % 3];
+                pattern /= 3;
+                let before = rest.len();
+                let expected = decode_renorm(value, &mut rest).unwrap();
+                let used = renorm_buffered(&mut value, &mut packed);
+                assert_eq!((value, used), (expected, before - rest.len()));
             }
         }
     }

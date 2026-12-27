@@ -1,0 +1,13 @@
+file,build,mode,threads,runs,original,compressed,encode_MB_s,decode_MB_s,encode_MiB,decode_MiB
+FORMAT.md,original,fast,1,5,18794,8511,4.07,4.75,3.64,2.44
+FORMAT.md,updated,fast,1,5,18794,8511,4.08,4.38,3.86,2.62
+FORMAT.md,original,baseline,1,5,18794,7206,1.51,1.38,39.08,34.69
+FORMAT.md,updated,baseline,1,5,18794,7206,2.1,1.87,24.3,20.02
+FORMAT.md,original,best,1,5,18794,7206,0.89,1.36,45.34,34.7
+FORMAT.md,updated,best,1,5,18794,7206,0.88,1.79,45.44,20.03
+small.jsonl,original,fast,1,5,262144,9858,58.5,61.54,3.72,2.67
+small.jsonl,updated,fast,1,5,262144,9858,60.31,61.31,3.92,2.88
+small.jsonl,original,baseline,1,5,262144,7976,4.15,3.16,43.05,35.19
+small.jsonl,updated,baseline,1,5,262144,7976,5.88,4.18,26.64,19.8
+small.jsonl,original,best,1,5,262144,7629,2.51,3.38,47.0,24.02
+small.jsonl,updated,best,1,5,262144,7629,2.5,3.49,47.11,24.19

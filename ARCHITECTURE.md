@@ -1,20 +1,44 @@
 # trit architecture
 
+## Archival candidate selection
+
+```mermaid
+flowchart LR
+    A[Raw chunk] --> B[Stored bytes]
+    A --> C[Baseline model]
+    A --> D{All samples noisy?}
+    D -->|No| E[Four ternary streams]
+    E --> F[Adaptive probabilities]
+    F --> G[Binary rANS]
+    C --> G
+    B --> H[Smallest valid payload]
+    G --> H
+    H --> I[Frame with CRC32C]
+```
+
 ## codec modes
 
 trit splits input into independent chunks so work parallelizes across cores
 with identical archives at every thread count. two codec tiers cover everyday
 speed and archival density.
 
-### fast everyday mode (v1.6, default)
+### fast everyday mode (v1.7, default)
 
-default compression uses 1 mib chunks (`chunk_log2 = 20`) and format 1.6
-(chunk mode 6). the lz77 parser uses a two-entry 4-byte hash bucket and a
+default compression uses 1 mib chunks (`chunk_log2 = 20`) and format 1.7
+(chunk mode 7). the lz77 parser uses a two-entry 4-byte hash bucket and a
 separate 8-byte match probe, three repeat offsets, 3-byte minimum matches, and
 bounded lazy lookahead. it sends
 literals and the three sequence code streams through independent 10-bit
 four-way byte rans coders. extra bits are packed separately. the writer
 chooses a stored chunk when the compressed payload is not smaller.
+
+Level 6 also tries a second parse using a larger table, exhaustive position
+sampling between matches and a lazy match score that estimates six bits per
+literal saved minus explicit offset bits. The encoder compares actual payload
+lengths and keeps the original parse on ties. Both use the same decoder.
+
+format 1.7 uses a streaming blake3 digest of the raw bytes in chunk order.
+format 1.6 uses the same lz77 payload under chunk mode 6 and a sha-256 trailer.
 
 ### legacy fast mode (v1.3)
 
@@ -95,28 +119,56 @@ and links it to the integer reference.
 each mode picks the smallest valid representation per chunk, with ties favoring
 the lower mode number:
 
-- default (`trit`): mode 3 or stored (mode 0).
+- default (`trit`): mode 6 or stored (mode 0).
 - `--baseline`: mode 1 or stored (mode 0).
 - `--weights`: stored (mode 0), mode 1, or mode 2.
 - `--best`: stored (mode 0), mode 1, or mode 5.
 
-before trying any ssm candidate (`--best` or `--weights`), an 8 kib prefix
-probe checks the chunk's order-0 collision probability and four-byte window
-repeats. if the prefix looks incompressible, the encoder skips ssm
+before trying any ssm candidate (`--best` or `--weights`), an 8 KiB probe at the start, middle and end checks the chunk's order-0 collision probability and four-byte window
+repeats. if all samples look incompressible, the encoder skips ssm
 initialization and encoding for that chunk and still chooses between baseline
 and stored. stored chunks can still be larger than the original after archive
 framing. the decoder only runs the model selected by each chunk.
 
-readers accept format major 1, minor 0 through 5 (including legacy 1.2 and 1.4
-archives). the fast writer always emits format 1.3. the baseline writer emits
-format 1.1. `--weights` emits 1.2 and `--best` emits 1.5 only when at least one
+readers accept format major 1, minor 0 through 7 (including legacy 1.2 and 1.4
+archives). the baseline writer emits format 1.1.
+`--weights` emits 1.2 and `--best` emits 1.5 only when at least one
 chunk selects an ssm mode; otherwise both emit the same 1.1 archive as
 `--baseline`. ssm headers record the model id and sha256 digest of the exact
 weights file, not the weights themselves. headers and chunks carry crc32c
-checksums, and the trailer records the original length and sha256 digest.
+checksums, and the trailer records the original length and stream digest.
 workers own separate model state, and chunks are written in input order
 regardless of thread count. see the [archive format](FORMAT.md) for framing
 details.
+
+## Scheduling and verification
+
+Fast compression keeps at most one reusable chunk per worker in flight.
+The caller submits each chunk as it is read, takes results in input order,
+updates the archive digest, writes the frame and refills its buffer. A short
+first chunk or one worker runs inline. Modeled compression and decompression
+use ordered batches, creating threads only when there is parallel work.
+On a failed write the receivers are dropped and outstanding tasks finish
+before the error returns.
+
+When there are at least two workers per chunk, a mode 5 frame of at least
+64 KiB can split its four streams across spare workers. Encoding can score
+the baseline at the same time. The baseline still wins equal-sized ties.
+Mode 6 and 7 payloads of at least 128 KiB can decode the literal and three sequence
+streams concurrently before replaying the LZ77 matches. CRC32C is checked
+after reconstruction. Thread counts never change the archive layout.
+
+The v1.6 compatibility writer and older formats use ring's SHA-256 backend.
+The v1.7 reader and writer compute BLAKE3 over the same uncompressed bytes.
+If a pool of at least three workers already exists, chunks of at least
+512 KiB use BLAKE3’s parallel update in that pool. Smaller chunks and
+single-threaded runs use the serial update. Chunks enter the digest in
+file order in both cases.
+The NEON model kernel converts decay from Q15 to Q31 and uses a rounded
+doubling multiply-high. The narrow path requires an absolute input update
+of at most 32,768. Larger values use wide arithmetic. NEON encoding can
+share initial predictor work between the first stream and baseline, while
+single-thread decoding can evaluate four streams in a batch.
 
 ## what profiling changed
 
@@ -125,18 +177,34 @@ vector ssm inference with generated weights on one xeon core, where the best of
 five trials improved from 44.382 to 169.134 kb/s across two optimization
 rounds. the optimized path caches first-layer projections by byte because they
 depend only on the embedding and fixed weights, and uses avx2 vector kernels on
-x86-64 with portable integer kernels elsewhere. tests compare every optimized
+x86-64, NEON on ARM64 and portable integer fallbacks. tests compare every optimized
 path against the scalar reference equations.
 
-v1.3 through v1.5 moved the end-to-end bottlenecks at both tiers:
+v1.3 through v1.6 moved the end-to-end bottlenecks at both tiers:
 
 - everyday speed: replacing the bit-level default with byte-level lz77 and
-  four-way interleaved static byte rans lifted single-thread canterbury
-  throughput from 2.54 / 2.46 mb/s (encode / decode) to 56.36 / 71.79 mb/s in
-  5.00 mib peak rss.
+  four-way interleaved static byte rans shifted the trade-off toward throughput.
 - archival speed and memory: batching four independent mode 5 streams for simd,
   sizing match tables to `2^20` entries per lane, reusing encoder buffers and
-  fallback predictors, and fast-failing incompressible chunks lifted
-  single-thread `--best` encode on canterbury from 0.134 mb/s in v1.0 to 1.26
-  mb/s in v1.5.0 while cutting encode peak rss to 38.09 mib (below both
-  `trit --baseline` at 55.75 mib and `xz -9e` at 44.25 mib).
+  fallback predictors, and fast-failing incompressible chunks reduced
+  encoding cost while retaining the stronger archival model.
+
+the overall canterbury results below are from the
+[v1.6 rss suite](README.md#measured-v16-benchmarks), run on 2026-12-20 at
+`bc1d778` on a 4-vcpu intel xeon ubuntu 22.04.5 vm. each codec ran five
+single-threaded round trips per file.
+
+| codec | compressed bytes | ratio | encode mb/s | decode mb/s | encode peak rss mib | decode peak rss mib |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| trit | 678068 | 0.2412 | 56.72 | 74.94 | 4.75 | 4.12 |
+| trit --baseline | 524046 | 0.1864 | 2.60 | 2.53 | 55.75 | 37.00 |
+| trit --best | 495596 | 0.1763 | 1.25 | 2.27 | 38.10 | 36.00 |
+| zstd -3 | 635691 | 0.2262 | 77.03 | 104.34 | 4.12 | 3.12 |
+| zstd -19 | 524402 | 0.1866 | 3.27 | 97.66 | 20.25 | 3.12 |
+| xz -6 | 492276 | 0.1751 | 3.34 | 52.62 | 27.25 | 2.75 |
+| xz -9e | 493080 | 0.1754 | 1.82 | 54.07 | 44.25 | 2.75 |
+
+on the separate [32 mib scaling fixture](README.md#32-mib-thread-scaling),
+four threads raised default encode throughput from 163.24 to 221.05 mb/s
+and decode throughput from 221.21 to 251.20 mb/s, with five runs per pass.
+encode peak rss rose from 5.38 to 12.50 mib.

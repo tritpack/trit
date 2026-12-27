@@ -1,8 +1,9 @@
 //! byte lz77 with repeat offsets and 10-bit rans streams
 
+use rayon::prelude::*;
 use std::io;
 
-use trit_rans::fast_rans::{decode_bytes, encode_bytes};
+use trit_rans::fast_rans::{decode_bytes, encode_bytes, try_encode_bytes};
 
 use crate::{
     fast::{BitReader, BitWriter, encode_length, match_tail},
@@ -29,9 +30,24 @@ pub(crate) struct Encoder {
 }
 
 impl Encoder {
-    pub(crate) fn encode(&mut self, raw: &[u8], output: &mut Vec<u8>) {
-        self.parse(raw);
+    // Empty output means the caller should store the original chunk.
+    pub(crate) fn encode<const DENSE: bool>(&mut self, raw: &[u8], output: &mut Vec<u8>) {
+        self.parse::<DENSE>(raw);
         output.clear();
+        // Without matches the source itself is the literal stream. If it
+        // needs raw coding, even the stream alone exceeds the frame budget.
+        // Leave both the literal scratch and the output payload unallocated.
+        if self.ll_codes.is_empty() {
+            output.resize(HEADER_LEN, 0);
+            if !try_encode_bytes(raw, output, &mut self.entropy_scratch) {
+                output.clear();
+                return;
+            }
+            put_word(output, 1, raw.len());
+            let len = output.len() - HEADER_LEN;
+            put_word(output, 2, len);
+            return;
+        }
         output.resize(HEADER_LEN, 0);
         put_word(output, 0, self.ll_codes.len());
         put_word(output, 1, self.literals.len());
@@ -53,8 +69,12 @@ impl Encoder {
         output.extend_from_slice(&self.extra);
     }
 
-    fn parse(&mut self, raw: &[u8]) {
-        let hash_bits = raw.len().max(256).ilog2().min(HASH_BITS);
+    fn parse<const DENSE: bool>(&mut self, raw: &[u8]) {
+        let hash_bits = raw
+            .len()
+            .max(256)
+            .ilog2()
+            .min(if DENSE { 17 } else { HASH_BITS });
         self.table.clear();
         self.table.resize(1 << hash_bits, [0; 2]);
         self.long.clear();
@@ -80,7 +100,11 @@ impl Encoder {
             );
             if matched.len == 0 {
                 no_match += 1;
-                pos += 1 + (no_match >> 6).min(15);
+                pos += if DENSE {
+                    1
+                } else {
+                    1 + (no_match >> 6).min(15)
+                };
                 continue;
             }
             let mut matched = matched;
@@ -93,9 +117,16 @@ impl Encoder {
                     raw,
                     pos + 1,
                     reps,
-                    matched.len + 2,
+                    if DENSE { matched.len } else { matched.len + 2 },
                 );
-                if next.len > matched.len + 1 {
+                // Estimate saved literal bits minus explicit distance bits.
+                // The ordinary parse remains a candidate for the entire chunk.
+                let prefer_next = if DENSE && next.len > 0 {
+                    next.savings(pos + 1, reps) > matched.savings(pos, reps) + 6
+                } else {
+                    next.len > matched.len + 1
+                };
+                if prefer_next {
                     pos += 1;
                     matched = next;
                 }
@@ -142,7 +173,9 @@ impl Encoder {
             no_match = 0;
         }
         bits.finish();
-        self.literals.extend_from_slice(&raw[anchor..]);
+        if anchor != 0 {
+            self.literals.extend_from_slice(&raw[anchor..]);
+        }
     }
 }
 
@@ -154,6 +187,18 @@ fn put_word(output: &mut [u8], index: usize, value: usize) {
 struct Match {
     prev: usize,
     len: usize,
+}
+
+impl Match {
+    fn savings(self, pos: usize, reps: [usize; 3]) -> isize {
+        let offset = pos - self.prev;
+        let extra = if reps.contains(&offset) {
+            0
+        } else {
+            offset.ilog2() as isize
+        };
+        6 * self.len as isize - extra
+    }
 }
 
 #[inline]
@@ -254,7 +299,12 @@ pub(crate) struct Decoder {
 }
 
 impl Decoder {
-    pub(crate) fn decode(&mut self, payload: &[u8], raw: &mut [u8]) -> io::Result<()> {
+    pub(crate) fn decode(
+        &mut self,
+        payload: &[u8],
+        raw: &mut [u8],
+        parallel: bool,
+    ) -> io::Result<()> {
         let (header, mut payload) = payload
             .split_first_chunk::<HEADER_LEN>()
             .ok_or_else(|| invalid("truncated fast chunk header"))?;
@@ -284,18 +334,27 @@ impl Decoder {
             return Err(invalid("invalid fast chunk stream lengths"));
         }
         let [lit, ll, ml, of, extra] = streams;
-        for (stream, len, buffer) in [
+        let streams = [
             (lit, literals_len, &mut self.literals),
             (ll, num_sequences, &mut self.ll_codes),
             (ml, num_sequences, &mut self.ml_codes),
             (of, num_sequences, &mut self.of_codes),
-        ] {
+        ];
+        let decode = |(stream, len, buffer): (&[u8], usize, &mut Vec<u8>)| {
             decode_bytes(stream, len, buffer).map_err(|error| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("invalid fast v2 chunk entropy stream: {error}"),
                 )
-            })?;
+            })
+        };
+        if parallel {
+            let results: Vec<_> = streams.into_par_iter().map(decode).collect();
+            for result in results {
+                result?;
+            }
+        } else {
+            streams.into_iter().try_for_each(decode)?;
         }
         let mut bits = BitReader::new(extra);
         let mut literals = self.literals.as_slice();
@@ -326,6 +385,21 @@ impl Decoder {
             let src = end
                 .checked_sub(offset)
                 .ok_or_else(|| invalid("invalid fast chunk match offset"))?;
+            // The common case has few literals and a short, distant
+            // match. Copy fixed words into the still-unwritten suffix.
+            // Every speculative byte is overwritten before it is read.
+            if lit_len <= 8
+                && match_len <= 16
+                && offset >= 16
+                && end + 16 <= raw.len()
+                && let Some(word) = literals.first_chunk::<8>()
+            {
+                raw[dst..dst + 8].copy_from_slice(word);
+                literals = &literals[lit_len..];
+                raw.copy_within(src..src + 16, end);
+                dst = end + match_len;
+                continue;
+            }
             if lit_len != 0 {
                 let (prefix, rest) = literals
                     .split_at_checked(lit_len)
@@ -361,7 +435,8 @@ fn copy_match(raw: &mut [u8], src: usize, dst: usize, len: usize, offset: usize)
             raw.copy_within(src + 8..src + 16, dst + 8);
         }
     } else if offset >= len {
-        raw.copy_within(src..src + len, dst);
+        let (history, output) = raw.split_at_mut(dst);
+        output[..len].copy_from_slice(&history[src..src + len]);
     } else if offset == 1 {
         let byte = raw[src];
         raw[dst..dst + len].fill(byte);
@@ -379,6 +454,37 @@ fn copy_match(raw: &mut [u8], src: usize, dst: usize, len: usize, offset: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_match_parse_borrows_literals_and_discards_raw_candidates() {
+        let mut encoder = Encoder::default();
+        let mut output = Vec::new();
+        // Every triple is unique, but a 128-symbol alphabet can still compress.
+        let raw: Vec<u8> = (0..64)
+            .flat_map(|i| (64..128).flat_map(move |j| [i, j]))
+            .collect();
+        encoder.encode::<false>(&raw, &mut output);
+        assert!(encoder.ll_codes.is_empty());
+        assert_eq!(encoder.literals.capacity(), 0);
+        assert!(!output.is_empty() && output.len() < raw.len());
+        let mut decoded = vec![0; raw.len()];
+        Decoder::default()
+            .decode(&output, &mut decoded, false)
+            .unwrap();
+        assert_eq!(decoded, raw);
+        // Reusing a buffer must discard the preceding compressed payload.
+        let uniform: Vec<u8> = (0..=255).collect();
+        encoder.encode::<true>(&uniform, &mut output);
+        assert!(output.is_empty());
+        assert_eq!(encoder.literals.capacity(), 0);
+    }
+
+    #[test]
+    fn nonoverlapping_match_copies_exactly_to_the_end_of_the_chunk() {
+        let mut raw = *b"abcdefghijklmnopqrst_________";
+        copy_match(&mut raw, 4, 20, 9, 16);
+        assert_eq!(&raw, b"abcdefghijklmnopqrstefghijklm");
+    }
 
     #[test]
     fn long_probe_finds_a_match_evicted_from_the_short_bucket() {
@@ -418,11 +524,11 @@ mod tests {
 
         let mut decoder = Decoder::default();
         let mut raw = [0; 26];
-        decoder.decode(&payload, &mut raw).unwrap();
+        decoder.decode(&payload, &mut raw, false).unwrap();
         assert_eq!(&raw, b"abcdefghabchabghabchhabgha");
 
         *payload.last_mut().unwrap() |= 0x80;
-        let error = decoder.decode(&payload, &mut raw).unwrap_err();
+        let error = decoder.decode(&payload, &mut raw, false).unwrap_err();
         assert_eq!(error.to_string(), "unused fast chunk extra bits");
     }
 }
