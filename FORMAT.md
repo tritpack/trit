@@ -1,10 +1,10 @@
-# .trit format, version 1.6
+# .trit format, version 1.7
 
 all framing integers are unsigned and big-endian, with no alignment or padding.
-readers accept major 1, minor 0 through 6. versions 1.0 and 1.1 apply the same
-mode rules, including baseline modeled mode under a 1.0 header. Historical 1.0
-writers emitted only stored chunks. the default byte lz77 writer emits 1.6, even
-for empty or all-stored archives. the legacy fast api still emits 1.3.
+readers accept major 1, minor 0 through 7. versions 1.0 and 1.1 apply the same
+mode rules, including baseline modeled mode under a 1.0 header. historical 1.0
+writers emitted only stored chunks. the default byte lz77 writer emits 1.7, even
+for empty or all-stored archives. the legacy fast apis still emit 1.3 and 1.6.
 the baseline and weights-enabled writers emit
 1.1 unless the archive contains at least one SSM-modeled chunk, in which case
 they emit 1.2. the `--best` writer emits 1.5 if a chunk selects batched ssm,
@@ -15,8 +15,8 @@ otherwise it emits the same 1.1 archive as the baseline writer.
 | Field | Bytes | Value |
 | --- | ---: | --- |
 | Magic | 4 | ASCII `TRIT` |
-| major, minor | 2 | one byte each: 1, then 0 through 6 |
-| flags | 2 | zero in 1.0 and 1.1; `SSM_FLAG = 1` in 1.2; `FAST_FLAG = 2` in 1.3; `FAST_SSM_FLAG = 4` in 1.4; `BATCH_SSM_FLAG = 8` in 1.5; `FAST_V2_FLAG = 16` in 1.6 |
+| major, minor | 2 | one byte each: 1, then 0 through 7 |
+| flags | 2 | zero in 1.0 and 1.1; `SSM_FLAG = 1` in 1.2; `FAST_FLAG = 2` in 1.3; `FAST_SSM_FLAG = 4` in 1.4; `BATCH_SSM_FLAG = 8` in 1.5; `FAST_V2_FLAG = 16` in 1.6; `FAST_V2_BLAKE3_FLAG = 32` in 1.7 |
 | Chunk log2 | 1 | Maximum chunk size is `2^chunk_log2` bytes (0–22); `DEFAULT_FAST_CHUNK_LOG2 = 20` (1 MiB) for byte LZ77, 22 (4 MiB) otherwise |
 | Model ID | 1 | 1 (ternary micro-SSM arch v1) in 1.2, 1.4 and 1.5; zero otherwise |
 | Weights hash | 32 | SHA-256 of the whole external or bundled `.tssm` file in 1.2, 1.4 and 1.5; all zero otherwise |
@@ -27,10 +27,10 @@ otherwise it emits the same 1.1 archive as the baseline writer.
 | Field | Bytes | Value |
 | --- | ---: | --- |
 | Raw length | 4 | 1 to the maximum chunk size, inclusive |
-| mode | 1 | 0 for stored; 1 for baseline modeled; 2 for ssm-modeled; 3 for byte lz77 + rans; 4 for fast ssm; 5 for batched ssm; 6 for byte lz77 + 10-bit rans |
+| mode | 1 | 0 for stored; 1 for baseline modeled; 2 for ssm-modeled; 3 for byte lz77 + rans; 4 for fast ssm; 5 for batched ssm; 6 and 7 for byte lz77 + 10-bit rans |
 | Payload length | 4 | Equal to raw length for stored; nonzero and less than raw length otherwise |
 | Raw CRC32C | 4 | CRC32C of the uncompressed chunk |
-| payload | payload length | unmodified bytes for mode 0; binary rans for modes 1, 2 and 4; sequence payload below for modes 3 and 6; four binary rans streams for mode 5 |
+| payload | payload length | unmodified bytes for mode 0; binary rans for modes 1, 2 and 4; sequence payload below for modes 3, 6 and 7; four binary rans streams for mode 5 |
 
 The encoder fills each chunk to its maximum size except for the last.
 Readers also accept shorter intermediate chunks.
@@ -119,7 +119,7 @@ All states must finish at `2^23` with no remaining bytes.
 
 mode 6 requires a 1.6 header with flag 16, model id zero, and a zero weights
 hash. modes 0 and 1 are unchanged; modes 2 through 5 are invalid in 1.6.
-the default writer stores the chunk if the compressed payload is not smaller.
+the writer stores the chunk if the compressed payload is not smaller.
 
 mode 6 uses the mode 3 payload layout, literal-length codes, and extra-bit
 packing. match-length codes represent the match length minus 3, rather than
@@ -131,6 +131,13 @@ the repeat list, dropping the last entry.
 
 the byte rans stream tags, tables, state bounds, and interleaving are the same
 as in mode 3, but the total frequency and state divisor are 1024 instead of 4096.
+
+### mode 7: byte lz77 with a blake3 archive trailer
+
+mode 7 requires a 1.7 header with flag 32, model id zero, and a zero weights
+hash. its payload is identical to mode 6. modes 0 and 1 are unchanged; modes
+2 through 6 are invalid in 1.7. the header selects the blake3 trailer even
+when every chunk is stored or the archive is empty.
 
 ### Mode 4: fast ternary SSM with adaptive probability map
 
@@ -183,7 +190,7 @@ lower modes on ties.
 | --- | ---: | --- |
 | End tag | 1 | `0xFF` |
 | Total length | 8 | Sum of the raw chunk lengths |
-| SHA-256 | 32 | Digest of all raw bytes in order |
+| digest | 32 | sha-256 in 1.0 through 1.6; unkeyed blake3 in 1.7 |
 
 At a frame boundary, `0xFF` cannot be the first byte of a valid big-endian raw
 length, so it unambiguously starts the trailer. Decoders require the trailer,
@@ -307,12 +314,12 @@ exhaustion is an error. Update the models with the decoded bit. After exactly
 
 CRC32C uses reflected Castagnoli polynomial 0x82F63B78, initial register
 0xFFFFFFFF and final XOR 0xFFFFFFFF (ASCII `123456789` gives 0xE3069283).
-CRC fields are big-endian, unlike the rANS state. SHA-256 is the standard
-32-byte digest in digest order, without reversal. Header CRC covers offsets
-0..41 inclusive. Chunk CRC covers raw chunk bytes only. Trailer SHA covers
-concatenated raw bytes only, with no framing or compressed bytes.
+crc fields are big-endian, unlike the rans state. both trailer digests use the
+standard 32-byte output in digest order, without reversal. header crc covers
+offsets 0..41 inclusive. chunk crc covers raw chunk bytes only. the trailer
+digest covers concatenated raw bytes only, with no framing or compressed bytes.
 
-Reject bad magic, versions outside major 1/minor 0..4, invalid flags/model/hash,
+reject bad magic, versions outside major 1/minor 0..7, invalid flags/model/hash,
 chunk_log2>22, unknown mode, raw length zero or above the header maximum,
 stored length inequality, modeled length zero or >=raw length, invalid rANS
 initialization/renormalization/termination, CRC mismatch, total raw length

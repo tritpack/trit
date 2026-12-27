@@ -43,6 +43,9 @@ struct Args {
     /// choose fast or best from a 64 KiB sample
     #[arg(long, requires="compress", conflicts_with_all=["best","baseline","weights","level"])]
     auto: bool,
+    /// write fast format 1.6 for older readers
+    #[arg(long, requires="compress", conflicts_with_all=["auto","best","baseline","weights","level6","level7","level8","level9"])]
+    compat: bool,
     /// print machine-readable statistics
     #[arg(long, conflicts_with = "progress")]
     json: bool,
@@ -387,6 +390,9 @@ fn transfer(
         }
         (true, false, None) if args.baseline => {
             trit_core::compress_with_threads(&mut stream, &mut output, log, threads)?
+        }
+        (true, false, None) if args.compat => {
+            trit_core::compress_fast_v2_with_threads(&mut stream, &mut output, log, threads)?
         }
         (true, false, None) if args.level6 => {
             trit_core::compress_dense(&mut stream, &mut output, log, threads)?

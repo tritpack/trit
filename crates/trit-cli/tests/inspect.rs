@@ -22,6 +22,7 @@ fn verify_list_and_reject_corruption() {
         .success();
     let json = std::str::from_utf8(&list.get_output().stdout).unwrap();
     assert!(json.contains(r#""original":100000"#) && json.contains(r#""fast":2"#));
+    assert!(json.contains(r#""format":"1.7""#));
     for idx in [0, 60, data.len() - 1] {
         let mut bad = data.clone();
         bad[idx] ^= 1;
@@ -102,11 +103,35 @@ fn progress_and_auto_respect_small_worker_budget() {
         .assert()
         .success();
     assert!(output.get_output().stderr.ends_with(b"(done)\n"));
-    assert_eq!(output.get_output().stdout[5], 6);
+    assert_eq!(output.get_output().stdout[5], 7);
     cargo_bin_cmd!("trit")
         .args(["-d", "-", "-"])
         .write_stdin(output.get_output().stdout.clone())
         .assert()
         .success()
         .stdout(raw);
+}
+
+#[test]
+fn compatibility_writer_selects_v16_and_rejects_other_codecs() {
+    let raw = b"legacy archive".repeat(9000);
+    let output = cargo_bin_cmd!("trit")
+        .args(["--compat", "-1", "-c", "-", "-"])
+        .write_stdin(raw.clone())
+        .assert()
+        .success();
+    let data = &output.get_output().stdout;
+    assert_eq!(&data[4..9], &[1, 6, 0, 16, 16]);
+    cargo_bin_cmd!("trit")
+        .args(["-d", "-", "-"])
+        .write_stdin(data.clone())
+        .assert()
+        .success()
+        .stdout(raw);
+    for mode in ["--best", "--baseline", "--auto", "-6", "-7", "-8", "-9"] {
+        cargo_bin_cmd!("trit")
+            .args(["--compat", mode, "-c", "-", "-"])
+            .assert()
+            .failure();
+    }
 }

@@ -288,6 +288,15 @@ fn decode_rans(mut bytes: &[u8], len: usize, output: &mut Vec<u8>) -> Result<(),
 /// replaces the contents of `output` with exactly `len` decoded bytes.
 /// the output may be partially written on error.
 pub fn decode_bytes(payload: &[u8], len: usize, output: &mut Vec<u8>) -> Result<(), Error> {
+    if len != 0
+        && let Some((&RANS, bytes)) = payload.split_first()
+    {
+        let result = decode_rans(bytes, len, output);
+        if result.is_err() {
+            output.clear();
+        }
+        return result;
+    }
     output.clear();
     if len == 0 {
         return if payload.is_empty() {
@@ -314,7 +323,6 @@ pub fn decode_bytes(payload: &[u8], len: usize, output: &mut Vec<u8>) -> Result<
                 Ok(())
             }
         },
-        RANS => decode_rans(bytes, len, output),
         _ => Err(Error::Corrupt),
     }
 }
@@ -370,6 +378,24 @@ mod tests {
                         .is_err()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn rans_decode_overwrites_reused_output_when_sizes_change() {
+        let mut output = Vec::new();
+        let mut encoded = Vec::new();
+        let mut scratch = Vec::new();
+        for len in [8193, 1026, 4099] {
+            let sample: Vec<_> = (0..len).map(|i| ((i + len) % 3) as u8).collect();
+            encoded.clear();
+            encode_bytes(&sample, &mut encoded, &mut scratch);
+            assert_eq!(encoded[0], RANS);
+            decode_bytes(&encoded, len, &mut output).unwrap();
+            assert_eq!(output, sample);
+            assert!(decode_bytes(&encoded[..encoded.len() - 1], len, &mut output).is_err());
+            assert!(output.is_empty());
+            decode_bytes(&encoded, len, &mut output).unwrap();
         }
     }
 }
