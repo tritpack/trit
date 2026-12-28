@@ -24,21 +24,38 @@ speed and archival density.
 
 ### fast everyday mode (v1.7, default)
 
-default compression uses 1 mib chunks (`chunk_log2 = 20`) and format 1.7
-(chunk mode 7). the lz77 parser uses a two-entry 4-byte hash bucket and a
-separate 8-byte match probe, three repeat offsets, 3-byte minimum matches, and
-bounded lazy lookahead. it sends
-literals and the three sequence code streams through independent 10-bit
-four-way byte rans coders. extra bits are packed separately. the writer
-chooses a stored chunk when the compressed payload is not smaller.
+The default encoder uses 1 MiB chunks (`chunk_log2 = 20`) and format 1.7
+(chunk mode 7). The standard LZ77 search checks the two most recent match
+distances, a two-entry 4-byte hash bucket and a separate 8-byte probe.
+Repeat matches can be as short as three bytes. The parser looks one byte
+ahead for a longer match.
+
+For chunks of at least 64 KiB, the v1.7 writer samples 2 KiB at each end.
+If the two samples disagree it checks the middle. Two votes select a
+specialized search. Otherwise the chunk keeps the standard search.
+Each sample compares 8-byte windows at a stride of two bytes, counting
+only exact, nonzero repeats in a 512-entry table.
+
+- At 512 or more hits, the parser probes all three recent distances.
+  Reusing a distance saves explicit offset bits on repeating records.
+- At 128 to 511 hits with at most 32 distinct bytes, the parser omits the
+  4-byte table. In a small alphabet, coding a few literals can cost less
+  than specifying a distant match. Repeat offsets remain available.
+
+The encoder selects a loop once per chunk. No strategy identifier is needed
+in the archive. The literal stream and the three sequence streams use
+independent 10-bit four-way byte rANS coders. The writer packs extra bits
+separately and stores the original chunk if coding saves no space.
 
 Level 6 also tries a second parse using a larger table, exhaustive position
 sampling between matches and a lazy match score that estimates six bits per
 literal saved minus explicit offset bits. The encoder compares actual payload
 lengths and keeps the original parse on ties. Both use the same decoder.
 
-format 1.7 uses a streaming blake3 digest of the raw bytes in chunk order.
-format 1.6 uses the same lz77 payload under chunk mode 6 and a sha-256 trailer.
+Format 1.7 uses a streaming BLAKE3 digest of the raw bytes in chunk order.
+The v1.6 compatibility writer always uses the standard search and writes
+mode 6 with a SHA-256 trailer. Both formats support all three recent
+distances and use the same LZ77 payload layout.
 
 ### legacy fast mode (v1.3)
 

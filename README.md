@@ -130,13 +130,17 @@ trit --benchmark input.bin --json
 This build reads formats 1.0 through 1.7. Default fast compression and
 level 6 write format 1.7 with a BLAKE3 trailer. For readers supporting
 only up to 1.6, use `trit --compat -c input.bin input.trit`. This writes
-the same fast payload with the v1.6 framing and SHA-256 trailer. It supports
+the original v1.6 match choices, framing and SHA-256 trailer. It supports
 levels 1 through 5. Older readers cannot read v1.7 archives.
 
 Software release numbers and
 archive format versions are independent. See [FORMAT.md](FORMAT.md).
 
 ## Measurements
+
+[Adaptive match search](benchmarks/REPEAT-OFFSETS.md) compares the current
+fast encoder with the original v1.7 build and Zstd -3 on source code,
+structured records, request logs and random bytes.
 
 [Fast mode in v1.7](benchmarks/V17.md) compares the integrated build with
 v1.6 main, the previous improvements branch and the pipelined v1.7 writer.

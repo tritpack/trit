@@ -96,7 +96,7 @@ def compare(args, writer, name, data, mode, workers):
                         binary, zstd, mode, workers, data, source, Path(tmp)
                     )
                 if not zstd:
-                    key = label if args.v16_before and mode == "fast" else "shared"
+                    key = label if (args.v16_before or args.compare_sizes) and mode == "fast" else "shared"
                     if references.setdefault(key, archive) != archive:
                         raise ValueError(f"Trit archive changed for {name} {mode} {workers}")
                 sizes[label] = len(archive)
@@ -123,8 +123,11 @@ def main():
     parser.add_argument("--zstd", default="zstd")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--fast-only", action="store_true", help="measure everyday mode only")
-    parser.add_argument("--v16-before", action="store_true",
-                        help="compare v1.6 with v1.7 and verify --compat against v1.6")
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument("--compare-sizes", action="store_true",
+                            help="allow different fast archives across builds, checking repeatability within each")
+    comparison.add_argument("--v16-before", action="store_true",
+                            help="compare v1.6 with v1.7 and verify --compat against v1.6")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")

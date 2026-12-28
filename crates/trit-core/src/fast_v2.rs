@@ -8,6 +8,7 @@ use trit_rans::fast_rans::{decode_bytes, encode_bytes, try_encode_bytes};
 use crate::{
     fast::{BitReader, BitWriter, encode_length, match_tail},
     invalid,
+    probe::MatchSearch,
 };
 
 const MIN_MATCH: usize = 3;
@@ -31,8 +32,23 @@ pub(crate) struct Encoder {
 
 impl Encoder {
     // Empty output means the caller should store the original chunk.
-    pub(crate) fn encode<const DENSE: bool>(&mut self, raw: &[u8], output: &mut Vec<u8>) {
-        self.parse::<DENSE>(raw);
+    pub(crate) fn encode(&mut self, raw: &[u8], output: &mut Vec<u8>, search: MatchSearch) {
+        // Specialize the inner loop once per chunk. Only the ordinary
+        // parse changes strategy. The dense alternate keeps both tables.
+        match search {
+            MatchSearch::Standard => self.parse::<false, 2, false>(raw),
+            MatchSearch::ThreeDistances => self.parse::<false, 3, false>(raw),
+            MatchSearch::LongMatches => self.parse::<false, 2, true>(raw),
+        }
+        self.write_payload(raw, output);
+    }
+
+    pub(crate) fn encode_dense(&mut self, raw: &[u8], output: &mut Vec<u8>) {
+        self.parse::<true, 2, false>(raw);
+        self.write_payload(raw, output);
+    }
+
+    fn write_payload(&mut self, raw: &[u8], output: &mut Vec<u8>) {
         output.clear();
         // Without matches the source itself is the literal stream. If it
         // needs raw coding, even the stream alone exceeds the frame budget.
@@ -69,14 +85,19 @@ impl Encoder {
         output.extend_from_slice(&self.extra);
     }
 
-    fn parse<const DENSE: bool>(&mut self, raw: &[u8]) {
+    fn parse<const DENSE: bool, const DISTANCES: usize, const LONG_ONLY: bool>(
+        &mut self,
+        raw: &[u8],
+    ) {
         let hash_bits = raw
             .len()
             .max(256)
             .ilog2()
             .min(if DENSE { 17 } else { HASH_BITS });
         self.table.clear();
-        self.table.resize(1 << hash_bits, [0; 2]);
+        if !LONG_ONLY {
+            self.table.resize(1 << hash_bits, [0; 2]);
+        }
         self.long.clear();
         self.long.resize(1 << hash_bits, 0);
         self.literals.clear();
@@ -89,13 +110,13 @@ impl Encoder {
         let mut reps = [1, 4, 8];
         let scan_end = raw.len().saturating_sub(7);
         while pos < scan_end {
-            let matched = find_match::<false>(
+            let matched = find_match::<LONG_ONLY>(
                 &mut self.table,
                 &mut self.long,
                 hash_bits,
                 raw,
                 pos,
-                reps,
+                &reps[..DISTANCES],
                 MIN_MATCH,
             );
             if matched.len == 0 {
@@ -110,13 +131,13 @@ impl Encoder {
             let mut matched = matched;
             let match_start = pos;
             if matched.len < LAZY_LIMIT && pos + 1 < scan_end {
-                let next = find_match::<true>(
+                let next = find_match::<LONG_ONLY>(
                     &mut self.table,
                     &mut self.long,
                     hash_bits,
                     raw,
                     pos + 1,
-                    reps,
+                    &[],
                     if DENSE { matched.len } else { matched.len + 2 },
                 );
                 // Estimate saved literal bits minus explicit distance bits.
@@ -162,7 +183,9 @@ impl Encoder {
             for index in [first, last] {
                 if index <= last && index < scan_end {
                     let word = u64::from_le_bytes(*raw[index..].first_chunk::<8>().unwrap());
-                    insert(&mut self.table, hash_bits, index, word as u32);
+                    if !LONG_ONLY {
+                        insert(&mut self.table, hash_bits, index, word as u32);
+                    }
                     insert_long(&mut self.long, hash_bits, index, word);
                     if index == last || matched.len < 8 {
                         break;
@@ -212,31 +235,29 @@ fn insert(table: &mut [[u32; 2]], hash_bits: u32, pos: usize, word: u32) -> ([u3
 }
 
 #[inline]
-fn find_match<const LAZY: bool>(
+fn find_match<const LONG_ONLY: bool>(
     table: &mut [[u32; 2]],
     long: &mut [u32],
     hash_bits: u32,
     raw: &[u8],
     pos: usize,
-    reps: [usize; 3],
+    distances: &[usize],
     minimum: usize,
 ) -> Match {
     let word = u64::from_le_bytes(*raw[pos..].first_chunk::<8>().unwrap());
     let mut best = Match::default();
-    if !LAZY {
-        for offset in [reps[0], reps[1]] {
-            if let Some(prev) = pos.checked_sub(offset) {
-                let len = match_len(raw, prev, pos, word, MIN_MATCH);
-                if len > best.len {
-                    best = Match { prev, len };
-                    if len >= LAZY_LIMIT {
-                        break;
-                    }
+    for &offset in distances {
+        if let Some(prev) = pos.checked_sub(offset) {
+            let len = match_len(raw, prev, pos, word, MIN_MATCH);
+            if len > best.len {
+                best = Match { prev, len };
+                if len >= LAZY_LIMIT {
+                    break;
                 }
             }
         }
     }
-    let (entries, tag) = insert(table, hash_bits, pos, word as u32);
+    let short = (!LONG_ONLY).then(|| insert(table, hash_bits, pos, word as u32));
     let prev = insert_long(long, hash_bits, pos, word);
     if prev < pos && best.len < LAZY_LIMIT {
         let len = match_len(raw, prev, pos, word, 8);
@@ -244,7 +265,9 @@ fn find_match<const LAZY: bool>(
             return Match { prev, len };
         }
     }
-    if best.len < LAZY_LIMIT {
+    if let Some((entries, tag)) = short
+        && best.len < LAZY_LIMIT
+    {
         let threshold = if best.len == 0 {
             minimum.max(4)
         } else {
@@ -389,14 +412,14 @@ impl Decoder {
             // match. Copy fixed words into the still-unwritten suffix.
             // Every speculative byte is overwritten before it is read.
             if lit_len <= 8
-                && match_len <= 16
-                && offset >= 16
-                && end + 16 <= raw.len()
+                && match_len <= 32
+                && offset >= 32
+                && end + 32 <= raw.len()
                 && let Some(word) = literals.first_chunk::<8>()
             {
                 raw[dst..dst + 8].copy_from_slice(word);
                 literals = &literals[lit_len..];
-                raw.copy_within(src..src + 16, end);
+                raw.copy_within(src..src + 32, end);
                 dst = end + match_len;
                 continue;
             }
@@ -463,7 +486,7 @@ mod tests {
         let raw: Vec<u8> = (0..64)
             .flat_map(|i| (64..128).flat_map(move |j| [i, j]))
             .collect();
-        encoder.encode::<false>(&raw, &mut output);
+        encoder.encode(&raw, &mut output, MatchSearch::ThreeDistances);
         assert!(encoder.ll_codes.is_empty());
         assert_eq!(encoder.literals.capacity(), 0);
         assert!(!output.is_empty() && output.len() < raw.len());
@@ -474,7 +497,7 @@ mod tests {
         assert_eq!(decoded, raw);
         // Reusing a buffer must discard the preceding compressed payload.
         let uniform: Vec<u8> = (0..=255).collect();
-        encoder.encode::<true>(&uniform, &mut output);
+        encoder.encode_dense(&uniform, &mut output);
         assert!(output.is_empty());
         assert_eq!(encoder.literals.capacity(), 0);
     }
@@ -492,9 +515,9 @@ mod tests {
         let mut table = [[0; 2]; 256];
         let mut long = [0; 256];
         for pos in [0, 16, 32] {
-            find_match::<false>(&mut table, &mut long, 8, raw, pos, [1, 4, 8], 3);
+            find_match::<false>(&mut table, &mut long, 8, raw, pos, &[1, 4], 3);
         }
-        let matched = find_match::<false>(&mut table, &mut long, 8, raw, 48, [1, 4, 8], 3);
+        let matched = find_match::<false>(&mut table, &mut long, 8, raw, 48, &[1, 4], 3);
         assert_eq!((matched.prev, matched.len), (0, 8));
     }
 
@@ -504,10 +527,40 @@ mod tests {
         let mut table = [[0; 2]; 256];
         let mut long = [0; 256];
         for pos in [0, 16] {
-            find_match::<false>(&mut table, &mut long, 8, raw, pos, [1, 4, 8], 3);
+            find_match::<false>(&mut table, &mut long, 8, raw, pos, &[1, 4], 3);
         }
-        let matched = find_match::<true>(&mut table, &mut long, 8, raw, 32, [1, 4, 8], 10);
+        let matched = find_match::<false>(&mut table, &mut long, 8, raw, 32, &[], 10);
         assert_eq!((matched.prev, matched.len), (0, 12));
+    }
+
+    #[test]
+    fn fixed_width_copy_respects_the_match_and_output_boundaries() {
+        // One literal followed by 31 repeats, then a match 32 bytes back.
+        // Leave eight trailing literals to overwrite the speculative suffix.
+        for len in [23, 24, 25, 31, 32, 33] {
+            let mut payload = [2u32, 9, 10, 3, 3, 3, 1]
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect::<Vec<_>>();
+            payload.extend_from_slice(b"\x01atrailend");
+            payload.extend_from_slice(&[1, 1, 0]);
+            payload.extend_from_slice(&[1, 28, len - 3]);
+            payload.extend_from_slice(&[1, 0, 8]);
+            payload.push(0);
+            let mut raw = vec![0x55; 32 + usize::from(len) + 8];
+            Decoder::default()
+                .decode(&payload, &mut raw, false)
+                .unwrap();
+            let (matches, tail) = raw.split_at(raw.len() - 8);
+            assert!(matches.iter().all(|&b| b == b'a'));
+            assert_eq!(tail, b"trailend");
+            *payload.last_mut().unwrap() = 1;
+            assert!(
+                Decoder::default()
+                    .decode(&payload, &mut raw, false)
+                    .is_err()
+            );
+        }
     }
 
     #[test]
