@@ -1,0 +1,50 @@
+name: Corpus comparison
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: contains(github.event.pull_request.title, '[corpus]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          path: candidate
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+      - name: Build both CLI binaries
+        run: |
+          mkdir reports
+          for tree in base candidate; do
+            git -C "$tree" rev-parse HEAD >> reports/revisions.txt
+            (cd "$tree" && cargo build --locked --release -p trit-cli)
+          done
+          zstd --version
+          nproc
+      - name: Test the benchmark runner
+        run: python3 -m unittest discover -s candidate/benchmarks -p 'test_corpus.py'
+      - name: Compare structured data and source code
+        run: |
+          python3 candidate/benchmarks/corpus.py --cache samples --fetch \
+            --before base/target/release/trit --after candidate/target/release/trit \
+            --only events logs source --runs 5 > reports/structured.csv
+      - name: Compare Silesia and enwik8
+        run: |
+          python3 candidate/benchmarks/corpus.py --cache samples --fetch \
+            --before base/target/release/trit --after candidate/target/release/trit \
+            --only dickens mozilla mr nci ooffice osdb reymont samba sao webster xml x-ray enwik8 \
+            --runs 3 > reports/large.csv
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: corpus-comparison
+          path: reports/

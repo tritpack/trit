@@ -1,5 +1,7 @@
 # Local comparison
 
+Use the [public corpus comparison](CORPUS.md) for paired CLI benchmarks on real logs, JSONL, source code, Silesia and enwik8.
+
 See [fast mode in v1.7](V17.md) and [the v1.6 speed comparison](SPEED.md).
 
 The two builds are commit `bc1d778` and commit `e2b1edb`, compiled with Rust 1.99.1
