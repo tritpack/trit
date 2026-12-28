@@ -110,13 +110,13 @@ impl Encoder {
         let mut reps = [1, 4, 8];
         let scan_end = raw.len().saturating_sub(7);
         while pos < scan_end {
-            let matched = find_match::<LONG_ONLY>(
+            let matched = find_match::<LONG_ONLY, DISTANCES>(
                 &mut self.table,
                 &mut self.long,
                 hash_bits,
                 raw,
                 pos,
-                &reps[..DISTANCES],
+                reps,
                 MIN_MATCH,
             );
             if matched.len == 0 {
@@ -131,13 +131,13 @@ impl Encoder {
             let mut matched = matched;
             let match_start = pos;
             if matched.len < LAZY_LIMIT && pos + 1 < scan_end {
-                let next = find_match::<LONG_ONLY>(
+                let next = find_match::<LONG_ONLY, 0>(
                     &mut self.table,
                     &mut self.long,
                     hash_bits,
                     raw,
                     pos + 1,
-                    &[],
+                    reps,
                     if DENSE { matched.len } else { matched.len + 2 },
                 );
                 // Estimate saved literal bits minus explicit distance bits.
@@ -235,18 +235,21 @@ fn insert(table: &mut [[u32; 2]], hash_bits: u32, pos: usize, word: u32) -> ([u3
 }
 
 #[inline]
-fn find_match<const LONG_ONLY: bool>(
+fn find_match<const LONG_ONLY: bool, const DISTANCES: usize>(
     table: &mut [[u32; 2]],
     long: &mut [u32],
     hash_bits: u32,
     raw: &[u8],
     pos: usize,
-    distances: &[usize],
+    reps: [usize; 3],
     minimum: usize,
 ) -> Match {
     let word = u64::from_le_bytes(*raw[pos..].first_chunk::<8>().unwrap());
+    // Start the independent hash lookups before checking recent distances.
+    let short = (!LONG_ONLY).then(|| insert(table, hash_bits, pos, word as u32));
+    let prev = insert_long(long, hash_bits, pos, word);
     let mut best = Match::default();
-    for &offset in distances {
+    for offset in reps.into_iter().take(DISTANCES) {
         if let Some(prev) = pos.checked_sub(offset) {
             let len = match_len(raw, prev, pos, word, MIN_MATCH);
             if len > best.len {
@@ -257,8 +260,6 @@ fn find_match<const LONG_ONLY: bool>(
             }
         }
     }
-    let short = (!LONG_ONLY).then(|| insert(table, hash_bits, pos, word as u32));
-    let prev = insert_long(long, hash_bits, pos, word);
     if prev < pos && best.len < LAZY_LIMIT {
         let len = match_len(raw, prev, pos, word, 8);
         if len >= minimum.max(8) && len > best.len {
@@ -515,9 +516,9 @@ mod tests {
         let mut table = [[0; 2]; 256];
         let mut long = [0; 256];
         for pos in [0, 16, 32] {
-            find_match::<false>(&mut table, &mut long, 8, raw, pos, &[1, 4], 3);
+            find_match::<false, 2>(&mut table, &mut long, 8, raw, pos, [1, 4, 8], 3);
         }
-        let matched = find_match::<false>(&mut table, &mut long, 8, raw, 48, &[1, 4], 3);
+        let matched = find_match::<false, 2>(&mut table, &mut long, 8, raw, 48, [1, 4, 8], 3);
         assert_eq!((matched.prev, matched.len), (0, 8));
     }
 
@@ -527,9 +528,9 @@ mod tests {
         let mut table = [[0; 2]; 256];
         let mut long = [0; 256];
         for pos in [0, 16] {
-            find_match::<false>(&mut table, &mut long, 8, raw, pos, &[1, 4], 3);
+            find_match::<false, 2>(&mut table, &mut long, 8, raw, pos, [1, 4, 8], 3);
         }
-        let matched = find_match::<false>(&mut table, &mut long, 8, raw, 32, &[], 10);
+        let matched = find_match::<false, 0>(&mut table, &mut long, 8, raw, 32, [1, 4, 8], 10);
         assert_eq!((matched.prev, matched.len), (0, 12));
     }
 

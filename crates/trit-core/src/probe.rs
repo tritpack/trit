@@ -74,6 +74,11 @@ pub(crate) fn match_search(raw: &[u8]) -> MatchSearch {
 }
 
 fn classify(bytes: &[u8]) -> MatchSearch {
+    // Zero-padded binary fields can look like repeated text, but benefit
+    // from short matches. Keep the standard search for these samples.
+    if bytes.contains(&0) {
+        return MatchSearch::Standard;
+    }
     let mut recent = [0u64; 512];
     let mut hits = 0;
     for window in bytes.windows(8).step_by(2) {
@@ -138,6 +143,12 @@ mod tests {
             }
         }
         assert_eq!(match_search(&fields), LongMatches);
+        let mut padded = fields.clone();
+        for row in padded.as_chunks_mut::<32>().0 {
+            row[15] = 0;
+        }
+        assert_eq!(match_search(&padded), Standard);
+        assert_eq!(match_search(&b"abc\0def\0".repeat(8192)), Standard);
         repeated[..2048].copy_from_slice(&noise[..2048]);
         assert_eq!(match_search(&repeated), ThreeDistances);
         repeated[65536 - 2048..].copy_from_slice(&fields[..2048]);

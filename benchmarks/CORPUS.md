@@ -2,7 +2,8 @@
 
 Run the candidate and a compatible base build on the same host. Start with
 a small comparison from the candidate checkout. This requires Python 3.9+,
-Git, Rust, curl and Zstd on Linux or macOS.
+Git, Rust, curl and Zstd on Linux or macOS. Linux also requires GNU
+time at `/usr/bin/time`.
 
 ```sh
 D=$(mktemp -d)
@@ -41,9 +42,11 @@ temporary files. Benchmark reports contain sizes, input hashes and timings.
 
 ## Interpreting results
 
-The runner rotates program order, discards one warmup for each configuration
+The runner rotates program order, excludes a warmup from each timing
 and reports median elapsed throughput in decimal MB/s, median archive size
-(lower median for even counts) and maximum process RSS in MiB. Timing includes
+(lower median for even counts) and peak process RSS in MiB. On Linux, GNU
+time measures RSS during warmup to avoid counting the Python runner's memory.
+On macOS, RSS includes warmup and all timed trials. Timing includes
 startup and file I/O. It excludes verification. Each output must match the
 input hash. Each Trit build must decode the other build's first archive and
 emit identical bytes on every repeat and thread setting. Builds may choose
@@ -58,5 +61,6 @@ process startup. Keep results from runs with different sample hashes apart.
 
 Include `[corpus]` in a pull request title when opening it or pushing a
 revision to opt into the Ubuntu comparison. It benchmarks the PR merge
-against the base revision, then uploads CSVs and commit IDs as the
+against the base revision. It also compares five Zstd levels with automatic
+thread selection on events, logs, source and osdb. It uploads CSVs and commit IDs as the
 `corpus-comparison` artifact. No input files are uploaded.

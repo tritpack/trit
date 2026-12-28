@@ -33,7 +33,9 @@ ahead for a longer match.
 For chunks of at least 64 KiB, the v1.7 writer samples 2 KiB at each end.
 If the two samples disagree it checks the middle. Two votes select a
 specialized search. Otherwise the chunk keeps the standard search.
-Each sample compares 8-byte windows at a stride of two bytes, counting
+Samples containing a zero byte vote for the standard search to preserve
+short matches in padded binary fields. Other samples compare 8-byte
+windows at a stride of two bytes, counting
 only exact, nonzero repeats in a 512-entry table.
 
 - At 512 or more hits, the parser probes all three recent distances.

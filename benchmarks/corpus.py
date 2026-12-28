@@ -98,8 +98,8 @@ def benchmark(args, writer, name, data):
                     with tempfile.TemporaryDirectory(dir=work) as tmp:
                         archive, out = Path(tmp) / "data", Path(tmp) / "out"
                         enc, dec = commands(binary, level, threads, source, archive, out)
-                        et, em = measure(enc)
-                        dt, dm = measure(dec)
+                        et, em = measure(enc, warmup=run == 0)
+                        dt, dm = measure(dec, warmup=run == 0)
                         if digest(out) != signature:
                             raise ValueError(f"{name} {label} failed round trip")
                         if not level:
@@ -115,13 +115,12 @@ def benchmark(args, writer, name, data):
                                 reference[label] = fingerprint
                             elif reference[label] != fingerprint:
                                 raise ValueError(f"{name} {label} archive changed across runs or threads")
-                        if run:
-                            rows[label].append((archive.stat().st_size, et, dt, em, dm))
+                        rows[label].append((archive.stat().st_size, et, dt, em, dm))
             for label, _, level in codecs:
                 sizes, et, dt, em, dm = zip(*rows[label])
-                rates = [round(len(data) / median(times) / 1e6, 2) for times in (et, dt)]
+                rates = [round(len(data) / median(times[1:]) / 1e6, 2) for times in (et, dt)]
                 writer.writerow([name, signature, len(data), label, threads,
-                                 1 if level else threads, args.runs, median_low(sizes),
+                                 1 if level else threads, args.runs, median_low(sizes[1:]),
                                  *rates, round(max(em), 2), round(max(dm), 2)])
             sys.stdout.flush()
 

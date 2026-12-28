@@ -12,7 +12,16 @@ import tempfile
 from time import perf_counter
 
 
-def measure(command):
+def measure(command, *, warmup=False):
+    if warmup and sys.platform.startswith("linux"):
+        # A fork of this Python process can inherit its large resident set
+        # as the child's high-water mark. GNU time launches the codec from
+        # a small process instead. Keep its overhead out of timed trials.
+        with tempfile.TemporaryDirectory() as work:
+            report = Path(work) / "rss"
+            subprocess.run(["/usr/bin/time", "-f", "%M", "-o", report, "--", *command],
+                           check=True)
+            return 0.0, int(report.read_text()) / 1024
     start = perf_counter()
     with subprocess.Popen(command) as process:
         _, status, usage = os.wait4(process.pid, 0)
@@ -20,7 +29,9 @@ def measure(command):
         process.returncode = os.waitstatus_to_exitcode(status)
         if process.returncode:
             raise subprocess.CalledProcessError(process.returncode, command)
-    return elapsed, usage.ru_maxrss / (1048576 if sys.platform == "darwin" else 1024)
+    if sys.platform.startswith("linux"):
+        return elapsed, 0.0
+    return elapsed, usage.ru_maxrss / 1048576
 
 
 def inputs(tree):
@@ -49,7 +60,7 @@ def inputs(tree):
     yield "random", random.Random(42).randbytes(8 << 20), ("fast",)
 
 
-def trial(binary, zstd, mode, workers, data, src, tmp):
+def trial(binary, zstd, mode, workers, data, src, tmp, warmup):
     archive, decoded = tmp / "archive", tmp / "out"
     if zstd:
         level = "-3" if mode == "fast" else "-19"
@@ -61,8 +72,8 @@ def trial(binary, zstd, mode, workers, data, src, tmp):
         flags = [] if mode == "fast" else ["--" + mode]
         enc = cmd + flags + ["-c", src, archive]
         dec = cmd + ["-d", archive, decoded]
-    et, em = measure(enc)
-    dt, dm = measure(dec)
+    et, em = measure(enc, warmup=warmup)
+    dt, dm = measure(dec, warmup=warmup)
     if decoded.read_bytes() != data:
         raise ValueError(f"{binary} failed a round trip")
     return archive.read_bytes(), (et, dt, em, dm)
@@ -93,15 +104,14 @@ def compare(args, writer, name, data, mode, workers):
                 zstd = label.startswith("zstd")
                 with tempfile.TemporaryDirectory(dir=work) as tmp:
                     archive, metrics = trial(
-                        binary, zstd, mode, workers, data, source, Path(tmp)
+                        binary, zstd, mode, workers, data, source, Path(tmp), warmup=run == 0
                     )
                 if not zstd:
                     key = label if (args.v16_before or args.compare_sizes) and mode == "fast" else "shared"
                     if references.setdefault(key, archive) != archive:
                         raise ValueError(f"Trit archive changed for {name} {mode} {workers}")
                 sizes[label] = len(archive)
-                if run:
-                    results[label].append(metrics)
+                results[label].append(metrics)
             builds = builds[1:] + builds[:1]
     if args.v16_before and mode == "fast":
         if references["after"][4:8] != bytes([1, 7, 0, 32]) or sizes["before"] != sizes["after"]:
@@ -110,7 +120,7 @@ def compare(args, writer, name, data, mode, workers):
         enc, dec, em, dm = zip(*samples)
         mb = len(data) / 1e6
         writer.writerow([name, mode, workers, label, args.runs, len(data), sizes[label],
-                         round(mb / median(enc), 2), round(mb / median(dec), 2),
+                         round(mb / median(enc[1:]), 2), round(mb / median(dec[1:]), 2),
                          round(max(em), 2), round(max(dm), 2)])
         sys.stdout.flush()
 

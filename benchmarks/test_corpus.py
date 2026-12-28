@@ -7,9 +7,21 @@ import unittest
 from unittest.mock import patch
 
 import corpus
+import speed
 
 
 class CorpusTests(unittest.TestCase):
+    def test_linux_rss_comes_from_the_codec_warmup(self):
+        def fake_time(command, check):
+            self.assertTrue(check)
+            self.assertEqual(command[:4], ["/usr/bin/time", "-f", "%M", "-o"])
+            self.assertEqual(command[5:], ["--", "trit", "--version"])
+            Path(command[4]).write_text("2560\n")
+
+        with patch.object(speed.sys, "platform", "linux"), \
+                patch.object(speed.subprocess, "run", fake_time):
+            self.assertEqual(speed.measure(["trit", "--version"], warmup=True), (0, 2.5))
+
     def test_bad_cache_is_rejected(self):
         with tempfile.TemporaryDirectory() as work:
             path = Path(work)
@@ -36,7 +48,7 @@ class CorpusTests(unittest.TestCase):
             else:
                 data = b"wrong" if corrupt else data[1:]
             dst.write_bytes(data)
-            return 0.1, 3
+            return (0, 3) if kwargs.get("warmup") else (0.000001, 0)
 
         with patch.object(corpus, "measure", run), patch.object(corpus.subprocess, "run", run):
             corpus.benchmark(args, csv.writer(output), "test", b"sample")
@@ -46,6 +58,7 @@ class CorpusTests(unittest.TestCase):
         rows = self.simulate()
         self.assertEqual(len(rows), 4)
         self.assertEqual(rows[0][3:8], ["main", "1", "1", "2", "7"])
+        self.assertEqual(rows[0][8:], ["6.0", "6.0", "3", "3"])
 
     def test_archive_must_be_identical_across_thread_counts(self):
         with self.assertRaisesRegex(ValueError, "archive changed"):
