@@ -39,11 +39,15 @@ def verified(cache, name, fetch):
         cache.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=cache) as tmp:
             download = Path(tmp) / "download"
-            subprocess.run(["curl", "-fsSL", "--proto", "=https", "--retry", "2",
-                            "--max-time", "180", "-o", download, item["url"]], check=True)
-            if digest(download) != item["sha256"]:
-                raise ValueError(f"unexpected download for {name}")
-            download.replace(path)
+            for url in [item["url"], *item.get("mirrors", [])]:
+                result = subprocess.run(["curl", "-fsSL", "--proto", "=https", "--retry", "2",
+                                         "--max-time", "180", "-o", download, url])
+                if result.returncode == 0 and digest(download) == item["sha256"]:
+                    download.replace(path)
+                    break
+                print(f"Failed to fetch a verified {name} from {url}", file=sys.stderr)
+            else:
+                raise ValueError(f"no verified download for {name}")
     if not path.is_file() or digest(path) != item["sha256"]:
         raise ValueError(f"missing or incorrect {path}, see benchmarks/CORPUS.md")
     return path

@@ -5,6 +5,7 @@
   },
   "enwik8.zip": {
     "url": "https://mattmahoney.net/dc/enwik8.zip",
+    "mirrors": ["https://data.deepai.org/enwik8.zip"],
     "sha256": "547994d9980ebed1288380d652999f38a14fe291a6247c157c3d33d4932534bc"
   },
   "events.gz": {

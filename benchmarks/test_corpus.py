@@ -1,5 +1,6 @@
 import argparse
 import csv
+import hashlib
 import io
 from pathlib import Path
 import tempfile
@@ -28,6 +29,26 @@ class CorpusTests(unittest.TestCase):
             (path / "events.gz").write_bytes(b"bad")
             with self.assertRaisesRegex(ValueError, "incorrect"):
                 list(corpus.inputs(path, ["events"], False))
+
+    def test_only_verified_downloads_are_cached(self):
+        item = {"url": "primary", "mirrors": ["backup"],
+                "sha256": hashlib.sha256(b"correct").hexdigest()}
+        for data, status in [(b"correct", 0), (b"incorrect", 0), (b"correct", 1)]:
+            def fetch(cmd):
+                Path(cmd[-2]).write_bytes(b"bad" if cmd[-1] == "primary" else data)
+                return argparse.Namespace(returncode=0 if cmd[-1] == "primary" else status)
+
+            with tempfile.TemporaryDirectory() as work, \
+                    patch.dict(corpus.MANIFEST, {"sample": item}), \
+                    patch.object(corpus.subprocess, "run", fetch), \
+                    patch.object(corpus.sys, "stderr", io.StringIO()):
+                path = Path(work)
+                if status or data != b"correct":
+                    with self.assertRaisesRegex(ValueError, "no verified download"):
+                        corpus.verified(path, "sample", True)
+                    self.assertFalse((path / "sample").exists())
+                else:
+                    self.assertEqual(corpus.verified(path, "sample", True).read_bytes(), data)
 
     def test_zstd_threads_apply_only_to_compression(self):
         for threads, option in [(0, "-T0"), (1, "--single-thread"), (4, "-T4")]:

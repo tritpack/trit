@@ -39,6 +39,8 @@ temporary files. Benchmark reports contain sizes, input hashes and timings.
 - [Silesia](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia) contributes
   12 individual files, including the `osdb` database and `mozilla` binaries.
 - [enwik8](https://mattmahoney.net/dc/textdata.html) contributes 100 MB of XML.
+  If the original download fails or differs, the runner tries a DeepAI
+  mirror with the same required SHA-256. A bad local cache still fails.
 
 ## Interpreting results
 
