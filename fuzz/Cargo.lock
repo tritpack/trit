@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "trit-core"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "blake3",
  "crc32c",
@@ -371,18 +371,18 @@ dependencies = [
 
 [[package]]
 name = "trit-lz"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "trit-ssm",
 ]
 
 [[package]]
 name = "trit-rans"
-version = "1.5.0"
+version = "1.6.0"
 
 [[package]]
 name = "trit-ssm"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "sha2",
 ]

@@ -1,29 +1,35 @@
-# Changelog
+# changelog
 
-## Unreleased
+## v1.6.0
 
-- Fast compression now samples large chunks to select a match search.
-  This can reduce the size of repetitive records and numeric logs. Sizes
-  can also grow on some inputs. The v1.6 compatibility writer is unchanged.
-- Accelerated decoding of short, distant matches in v1.6 and v1.7 archives.
+**if you're sharing files with someone on v1.5.0**, use
+`trit --baseline -c input.bin shared.trit`. v1.6.0 reads your old archives.
+the other way around depends on how you compressed the file.
 
-- Default archives now use format 1.7 with a BLAKE3 trailer. Use
-  `--compat` to write v1.6 for older readers. Formats 1.0–1.6 still decode.
-- Overlapped fast encoding with input and output and reused chunk buffers.
-  Avoided two redundant copies when a match-free chunk needs raw storage.
+### using trit
 
-- Accelerated ARM64 checksums and integer prediction, skipped a redundant
-  coding pass for uniform byte tables and reduced LZ77 replay overhead.
-- Delayed worker startup, overlapped output with coding and allowed
-  independent streams to use spare workers without changing the format.
-- Added [file-level speed comparisons against Zstd](benchmarks/SPEED.md).
+- run `trit -t file.trit` to check an archive without extracting it.
+  `trit -l file.trit` also shows sizes and how many chunks used each codec.
+- pick a level from `-1` to `-9` or let `--auto` choose from a sample.
+  `-5` is the default. `-6` tries two ways to encode each chunk.
+- use `--progress` to see how much trit has read and `--memory-limit`
+  to limit the number of workers.
+- run `trit --benchmark file` to try fast, baseline and best on your own
+  data. add `--json` for one result per line.
 
-- Added full-stream verification and inspection, per-codec chunk counts,
-  JSON output, progress, worker budgeting and a local benchmark command.
-- Added nine compression presets, sample-based automatic selection and a
-  second LZ77 parse for level 6.
-- Reduced baseline memory use with packed probabilities and compact tables.
-  Moved archival CRC calculation into the worker pool.
-- Sampled three regions before skipping a ternary candidate. Some inputs
-  can now select different valid payloads with the same format.
-- Added a [benchmark comparison](benchmarks/README.md) and thread scaling script.
+### files and speed
+
+- fast mode now writes format 1.7 with a blake3 trailer. `--compat` writes
+  format 1.6 with sha-256. neither opens in trit v1.5.0.
+- fast mode reads the next chunk while workers compress earlier ones.
+  it reuses buffers and skips two copies when it stores a chunk with no matches.
+- the encoder checks a few samples before picking a match search. this
+  helps on some repetitive files. the compatibility writer keeps the old search.
+- trit packs extra bits four bytes at a time and copies short matches
+  in larger blocks when there's room.
+- spare workers can help with checksums and independent streams in a chunk.
+  arm64 also gets faster checksums and model prediction.
+- baseline uses smaller tables. archival mode checks three parts of a chunk
+  before deciding whether to skip the ternary model.
+
+[benchmark results and commands](benchmarks/README.md)
