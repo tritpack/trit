@@ -44,6 +44,70 @@ fn noisy(prefix: &[u8]) -> bool {
     true
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MatchSearch {
+    Standard,
+    ThreeDistances,
+    LongMatches,
+}
+
+/// Choose once per chunk, using the same samples at every thread count.
+/// A mixed chunk keeps the usual search unless two samples agree.
+pub(crate) fn match_search(raw: &[u8]) -> MatchSearch {
+    const WINDOW: usize = 2048;
+    if raw.len() < 64 * 1024 {
+        return MatchSearch::Standard;
+    }
+    let last = raw.len() - WINDOW;
+    let sample = |at| classify(&raw[at..at + WINDOW]);
+    let first = sample(0);
+    let end = sample(last);
+    if first == end {
+        return first;
+    }
+    let middle = sample(last / 2);
+    if middle == first || middle == end {
+        middle
+    } else {
+        MatchSearch::Standard
+    }
+}
+
+fn classify(bytes: &[u8]) -> MatchSearch {
+    // Zero-padded binary fields can look like repeated text, but benefit
+    // from short matches. Keep the standard search for these samples.
+    if bytes.contains(&0) {
+        return MatchSearch::Standard;
+    }
+    let mut recent = [0u64; 512];
+    let mut hits = 0;
+    for window in bytes.windows(8).step_by(2) {
+        let word = u64::from_le_bytes(window.try_into().unwrap());
+        let hash = word.wrapping_mul(0x9e37_79b1_85eb_ca87) >> 55;
+        let old = std::mem::replace(&mut recent[hash as usize], word);
+        hits += usize::from(old == word && word != 0);
+    }
+    // Frequent long repeats can cycle through three recent distances.
+    if hits >= bytes.len() / 4 {
+        return MatchSearch::ThreeDistances;
+    }
+    // In a small alphabet, four literals cost at most 20 bits using a
+    // fixed-width code. An explicit offset alone can consume that much.
+    // Require recurring longer sequences before dropping the short table.
+    if hits < bytes.len() / 16 {
+        return MatchSearch::Standard;
+    }
+    let mut seen = [false; 256];
+    for &byte in bytes {
+        seen[usize::from(byte)] = true;
+    }
+    if seen.iter().filter(|&&b| b).count() <= 32 {
+        MatchSearch::LongMatches
+    } else {
+        MatchSearch::Standard
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,6 +123,36 @@ mod tests {
                 seed as u8
             })
             .collect()
+    }
+
+    #[test]
+    fn fast_search_requires_agreement_and_preserves_small_chunks() {
+        use MatchSearch::*;
+        let noise = random_prefix().repeat(8);
+        let mut repeated = b"abcdefgh".repeat(8192);
+        assert_eq!(match_search(&noise), Standard);
+        assert_eq!(match_search(&repeated[..65535]), Standard);
+        assert_eq!(match_search(&repeated), ThreeDistances);
+
+        // Alternating repeated labels and variable fields over a small alphabet.
+        let mut fields = noise.clone();
+        for row in fields.as_chunks_mut::<32>().0 {
+            row[..16].copy_from_slice(b"record=12345678,");
+            for byte in &mut row[16..] {
+                *byte = b'0' + *byte % 10;
+            }
+        }
+        assert_eq!(match_search(&fields), LongMatches);
+        let mut padded = fields.clone();
+        for row in padded.as_chunks_mut::<32>().0 {
+            row[15] = 0;
+        }
+        assert_eq!(match_search(&padded), Standard);
+        assert_eq!(match_search(&b"abc\0def\0".repeat(8192)), Standard);
+        repeated[..2048].copy_from_slice(&noise[..2048]);
+        assert_eq!(match_search(&repeated), ThreeDistances);
+        repeated[65536 - 2048..].copy_from_slice(&fields[..2048]);
+        assert_eq!(match_search(&repeated), Standard);
     }
 
     #[test]

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fast compression now samples large chunks to select a match search.
+  This can reduce the size of repetitive records and numeric logs. Sizes
+  can also grow on some inputs. The v1.6 compatibility writer is unchanged.
+- Accelerated decoding of short, distant matches in v1.6 and v1.7 archives.
+
 - Default archives now use format 1.7 with a BLAKE3 trailer. Use
   `--compat` to write v1.6 for older readers. Formats 1.0–1.6 still decode.
 - Overlapped fast encoding with input and output and reused chunk buffers.

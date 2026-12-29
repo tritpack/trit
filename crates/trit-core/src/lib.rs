@@ -417,9 +417,14 @@ impl LzJob {
         match &mut self.encoder {
             LzEncoder::V1(encoder) => job.encoded = encoder.encode(&job.raw),
             LzEncoder::V2(encoder) => {
-                encoder.encode::<false>(&job.raw, &mut job.encoded);
+                let search = if matches!(mode, FastMode::V2Blake3) {
+                    probe::match_search(&job.raw)
+                } else {
+                    probe::MatchSearch::Standard
+                };
+                encoder.encode(&job.raw, &mut job.encoded, search);
                 if dense {
-                    encoder.encode::<true>(&job.raw, &mut self.alternate);
+                    encoder.encode_dense(&job.raw, &mut self.alternate);
                     if !self.alternate.is_empty()
                         && (job.encoded.is_empty() || self.alternate.len() < job.encoded.len())
                     {
