@@ -1,10 +1,13 @@
 # picking a match search for format 1.7
 
-on 16 mib of synthetic request logs, the adaptive encoder reduced archive
-size by 12.7% and increased compression throughput by 26.4% compared with
-`24e9ec3`. on synthetic jsonl job records, it saved 25.7% at a 2.8% cost
-in compression throughput. [match selection](../ARCHITECTURE.md#fast-everyday-mode-v17-default)
-depends on the data. the decoder accepts both encodings.
+on 16 mib of synthetic request logs, archives shrank 12.7% and compression ran
+26.4% faster than `24e9ec3`.
+
+on synthetic jsonl job records, it saved 25.7% at a 2.8% cost in compression
+throughput.
+
+[match selection](../ARCHITECTURE.md#fast-everyday-mode-v17-default) depends
+on the data. the decoder accepts both encodings.
 
 ## archive size in bytes
 
@@ -25,22 +28,31 @@ depends on the data. the decoder accepts both encodings.
 | random bytes | 1,039 / 1,050 | 1,053 / 1,221 | 988 / 1,354 |
 
 the tables use automatic threading for both compressors. extraction uses
-trit's automatic workers and zstd's usual decoder. rates are decimal mb/s
-of original input and include process startup and file i/o. see the
-[raw measurements](repeat-offsets.csv) for peak memory and single-thread
-performance. zstd compressed both structured samples faster on one thread.
+trit's automatic workers and zstd's usual decoder.
+
+rates are decimal mb/s of original input and include process startup and file
+i/o.
+
+see the [raw measurements](repeat-offsets.csv) for peak memory and
+single-thread performance.
+
+zstd compressed both structured samples faster on one thread.
 
 the job records repeat the same fields over and over. real logs vary more.
-some files get bigger. both versions compressed the 11 pinned canterbury
-files to 678,068 bytes in total. small timing differences on short files
-can come from startup alone.
+some files get bigger.
+
+both versions compressed the 11 pinned canterbury files to 678,068 bytes in
+total.
+
+small timing differences on short files can come from startup alone.
 
 ## run it yourself
 
 run from `86d1933` for the original comparison. later builds changed the
 search for binary data. you need python 3.9+, zstd and rust.
-the measurements used arm64 macos, rust 1.99.1 and zstd 1.5.7. the input
-tree is pinned to the same commit used in earlier benchmarks.
+
+the measurements used arm64 macos, rust 1.99.1 and zstd 1.5.7. the input tree
+is pinned to the same commit used in earlier benchmarks.
 
 ```sh
 D=$(mktemp -d)
@@ -54,6 +66,9 @@ python3 benchmarks/speed.py --tree "$D/input" --runs 15 --fast-only --compare-si
 ```
 
 the script takes the median of fifteen trials after warmup and rotates program
-order. it verifies every extraction and checks archive repeatability for
-each build at each thread count. omit `--compare-sizes` to require identical
-archives across both builds.
+order.
+
+it verifies every extraction and checks archive repeatability for each build
+at each thread count.
+
+omit `--compare-sizes` to require identical archives across both builds.

@@ -1,8 +1,9 @@
 # trit
 
 trit is a lossless file compressor. run `trit -c` to compress a file and
-`trit -d` to get it back. the default uses lz77 and rans. `--best` also
-tries a small ternary model that ships with the binary.
+`trit -d` to get it back. the default uses lz77 and rans.
+
+`--best` also tries a small ternary model that ships with the binary.
 
 ```sh
 trit -c input.bin input.trit
@@ -11,8 +12,9 @@ cmp input.bin restored.bin
 ```
 
 **sending a file to someone on v1.5.0?** use
-`trit --baseline -c input.bin shared.trit`. the new default writes format
-1.7 and `--compat` writes 1.6. v1.5.0 can't read either one.
+`trit --baseline -c input.bin shared.trit`.
+
+v1.5.0 reads neither the default format 1.7 nor format 1.6 from `--compat`.
 [more on compatibility](#archive-compatibility)
 
 ## install
@@ -24,8 +26,10 @@ brew install tritpack/tap/trit
 ```
 
 or grab the [latest release](https://github.com/tritpack/trit/releases/latest)
-for your system. check the sha256 digest against the matching checksum file
-and put `trit` somewhere on your path.
+for your system.
+
+check the sha256 digest against the matching checksum file and put `trit`
+somewhere on your path.
 
 to build this checkout, use cargo and rust 1.99.1 or newer
 
@@ -65,9 +69,10 @@ trit --stats -c input.bin stats.trit
 ```
 
 trit won't overwrite a file. when you extract to a path, trit checks the
-archive before putting the file in place. with `-` for stdout, a pipe can
-get some data before a later check fails. trit won't write binary data
-straight to a terminal.
+archive before putting the file in place.
+
+with `-` for stdout, a pipe can get some data before a later check fails. trit
+won't write binary data straight to a terminal.
 
 ## which mode?
 
@@ -81,10 +86,10 @@ start with the default. if the file is worth spending more time on, try
 | `-7` and `-8` | bit-level baseline, same codec as `--baseline` | 1 or 4 mib |
 | `-9` | same as `--best` | 4 mib |
 
-`--auto` tries fast mode on the first 64 kib. it picks `--best` if the
-sample is at least 8 kib, the compressed size is strictly between 20% and
-95% of the original and the memory budget allows it. otherwise it sticks
-with fast mode. this works on stdin too.
+`--auto` tries fast mode on the first 64 kib, even on stdin.
+
+it picks `--best` for samples of at least 8 kib with a ratio strictly between
+20% and 95% if memory allows. otherwise it keeps fast mode.
 
 ```sh
 trit --auto --progress --memory-limit 256M -c input.bin auto.trit
@@ -93,36 +98,48 @@ trit --benchmark input.bin --json
 ```
 
 `--benchmark` runs fast, baseline and best once each. it uses a temporary
-archive, checks each round trip and defaults to one thread. with `--json`
-you get one line per mode on stdout. inspection also uses stdout. during
-compression and extraction, stats go to stderr so they stay out of the file.
+archive, checks each round trip and defaults to one thread.
+
+with `--json` you get one line per mode on stdout. inspection also uses
+stdout.
+
+during compression and extraction, stats go to stderr so they stay out of the
+file.
 
 `--progress` reports bytes read. for a regular file it estimates how long
-it'll take to read the rest. the encoder may still have work left after that.
+it'll take to read the rest.
+
+the encoder may still have work left after that.
 
 ## threads and memory
 
 fast mode and extraction use all available cores by default. `--best`,
-`--baseline` and `--weights` start with one thread. try `--threads 4` for
-four workers or `--threads 0` for all cores. changing the thread count
-doesn't change the archive bytes.
+`--baseline` and `--weights` start with one thread.
 
-`--memory-limit 256M` gives the worker pool a 256 mib budget. trit allows
-128 mib per worker for extraction, 192 mib for archival compression or
-benchmarking, and 8 mib plus eight times the chunk size for fast compression.
-if one worker won't fit, trit stops. use an os limit if you need a hard cap.
+try `--threads 4` for four workers or `--threads 0` for all cores. changing
+the thread count doesn't change the archive bytes.
+
+`--memory-limit 256M` gives workers a 256 mib budget. each needs 128 mib to
+extract or 192 mib for archival compression or benchmarking.
+
+fast compression budgets 8 mib plus eight times the chunk size per worker.
+trit stops if one worker won’t fit. use an os limit for a hard cap.
 
 ## the model
 
-`--best` tries a four-stream ternary state space model. the weights take up
-24 kib and come with trit. the model doesn't always win. run `trit -l best.trit`
-to see how many chunks used it.
+`--best` tries a four-stream ternary state space model. the weights take up 24
+kib and come with trit. the model doesn't always win.
 
-`--weights model.tssm` tries your own weights. keep that file around. if
-any chunk uses it, you'll need the same file to extract or check the archive.
+run `trit -l best.trit` to see how many chunks used it.
 
-both modes sample 8 kib at the start, middle and end of a chunk. if all
-three look incompressible, trit skips the model and picks between the
+`--weights model.tssm` tries your own weights. keep that file around.
+
+if any chunk uses it, you'll need the same file to extract or check the
+archive.
+
+both modes sample 8 kib at the start, middle and end of a chunk.
+
+if all three look incompressible, trit skips the model and picks between the
 baseline and storing the bytes as they are.
 
 ## archive compatibility
@@ -136,8 +153,9 @@ program and the version in the file are separate.
 | a reader that supports format 1.6 but not 1.7 | `trit --compat -c input.bin input.trit` | 1.6 |
 | trit v1.5.0 | `trit --baseline -c input.bin input.trit` | 1.1 |
 
-`--compat` works with fast levels 1 through 5. it keeps the old match
-search and sha-256 trailer. the default and `-6` use blake3.
+`--compat` works with fast levels 1 through 5. it keeps the old match search
+and sha-256 trailer. the default and `-6` use blake3.
+
 see the [archive format](FORMAT.md) for the details.
 
 ## benchmarks
@@ -152,11 +170,13 @@ the tables below are from an older build that wrote format 1.6.
 
 ## measured v1.6 benchmarks
 
-measured on 2026-12-20 from main at `bc1d778` (the v1.6 default-mode merge)
-with `trit-bench --rss-suite` on the 11 pinned canterbury files. the machine
-was a 4-vcpu intel xeon kvm vm running ubuntu 22.04.5 (linux 6.8.0-1060-aws,
-x86_64), with rust 1.99.1 (release lto), zstd 1.4.8, and xz 5.2.5. every codec
-ran single-threaded for the canterbury comparison.
+we ran `trit-bench --rss-suite` on 11 canterbury files at `bc1d778` on
+2026-12-20. each codec used one thread.
+
+the machine was a 4-vcpu intel xeon kvm vm running ubuntu 22.04.5 (linux
+6.8.0-1060-aws, x86_64).
+
+we used rust 1.99.1 (release lto), zstd 1.4.8 and xz 5.2.5.
 
 | category | codec | original bytes | compressed bytes | ratio | encode mb/s | decode mb/s | encode peak rss mib | decode peak rss mib |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -189,25 +209,34 @@ ran single-threaded for the canterbury comparison.
 | overall | xz -6 | 2810784 | 492276 | 0.1751 | 3.34 | 52.62 | 27.25 | 2.75 |
 | overall | xz -9e | 2810784 | 493080 | 0.1754 | 1.82 | 54.07 | 44.25 | 2.75 |
 
-each file and codec ran 5 isolated child-process round trips verified byte-exact.
-timings sum the per-file medians across each category, ratios are compressed
-bytes divided by original bytes (including archive framing), throughput uses
-decimal mb of original input, and peak rss is the maximum observed via
-`/usr/bin/time`. default `trit` encodes at 56.72 mb/s and decodes at 74.94 mb/s
-with 4.75 mib peak encode rss. on the mixed category (`kennedy.xls`), it
-encodes at 120.92 vs 201.96 mb/s and decodes at 143.01 vs 284.64 mb/s, with
-128,427 vs 111,357 compressed bytes compared with `zstd -3`.
-`trit --best` reaches 0.1763 overall (smaller than
-`zstd -19` at 0.1866 and beating `xz -9e` on `text/code` at 0.2993 vs 0.3187)
-with 38.10 mib peak encode rss.
+each file and codec got five verified round trips in separate processes. times
+sum the per-file medians.
+
+ratio includes framing and divides compressed bytes by input bytes. speed uses
+decimal mb of input. peak rss comes from `/usr/bin/time`.
+
+default trit encoded at 56.72 mb/s and decoded at 74.94 mb/s with 4.75 mib
+peak encode rss.
+
+on `kennedy.xls` trit used 128,427 bytes vs 111,357 for `zstd -3`. encoding
+ran at 120.92 vs 201.96 mb/s and decoding at 143.01 vs 284.64 mb/s.
+
+`trit --best` reached 0.1763 overall vs 0.1866 for `zstd -19`. on text/code it
+reached 0.2993 vs 0.3187 for `xz -9e`.
+
+peak encode rss was 38.10 mib.
 
 ### 32 mib thread scaling
 
 the same machine ran a separate rss suite on the 33,554,432-byte
 `multi-chunk-32m` fixture, a seeded mix of text, records, and random bytes.
-these results are not included in the canterbury totals. both passes used
-five runs per codec, with one thread in the first pass and four threads for
-each trit mode in the second. zstd and xz stayed single-threaded in both passes.
+
+these results are not included in the canterbury totals.
+
+both passes used five runs per codec, with one thread in the first pass and
+four threads for each trit mode in the second.
+
+zstd and xz stayed single-threaded in both passes.
 
 | pass (trit threads) | codec | original bytes | compressed bytes | ratio | encode mb/s | decode mb/s | encode peak rss mib | decode peak rss mib |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -236,12 +265,14 @@ cargo build --locked --release -p trit-cli -p trit-bench
   --corpus-dir ~/.cache/trit-bench/canterbury --runs 5 --threads 1
 ```
 
-for the scaling runs, write
-`trit_bench::multi_chunk(trit_bench::MULTI_CHUNK_LEN)` from the
-[fixture generator](crates/trit-bench/src/lib.rs) as `multi-chunk-32m` in a
-directory by itself and pass that directory as `--corpus-dir`. use
-`--runs 5 --threads 1` and then `--runs 5 --threads 4`. the rss suite
-labels the staged fixture as binary because the filename has no extension.
+use `trit_bench::multi_chunk(trit_bench::MULTI_CHUNK_LEN)` from the
+[fixture generator](crates/trit-bench/src/lib.rs).
+
+save it as `multi-chunk-32m` in an empty directory and pass that directory to
+`--corpus-dir`.
+
+run with `--runs 5 --threads 1` and then `--runs 5 --threads 4`. the suite
+treats files without extensions as binary.
 
 ## read more
 

@@ -2,9 +2,8 @@
 
 ## v1.6.0
 
-**if you're sharing files with someone on v1.5.0**, use
-`trit --baseline -c input.bin shared.trit`. v1.6.0 reads your old archives.
-the other way around depends on how you compressed the file.
+v1.6.0 reads your old archives. to share a file with someone on v1.5.0, use
+`trit --baseline -c input.bin shared.trit`.
 
 ### using trit
 
@@ -21,10 +20,10 @@ the other way around depends on how you compressed the file.
 
 - fast mode now writes format 1.7 with a blake3 trailer. `--compat` writes
   format 1.6 with sha-256. neither opens in trit v1.5.0.
-- fast mode reads the next chunk while workers compress earlier ones.
-  it reuses buffers and skips two copies when it stores a chunk with no matches.
-- the encoder checks a few samples before picking a match search. this
-  helps on some repetitive files. the compatibility writer keeps the old search.
+- fast mode overlaps reads and compression. it reuses buffers and skips two
+  copies when storing a chunk with no matches.
+- the encoder samples each chunk to pick a match search. `--compat` keeps the
+  old search.
 - trit packs extra bits four bytes at a time and copies short matches
   in larger blocks when there's room.
 - spare workers can help with checksums and independent streams in a chunk.

@@ -5,8 +5,7 @@
 - profile baseline decoding on linux x86-64. compare avx2 with the scalar
   version on the same machine.
 - measure how much the current pipeline helps when the input is a slow pipe.
-- train separate models on text, code and structured data. keep whole files
-  out of training for the final comparison. count the weights in the size
-  and keep old archives readable.
+- train on text, code and structured data separately. hold out whole files,
+  count the weights and keep old archives readable.
 - work out how to seek, check a range and identify an external dictionary
   before changing the format again. keep pipes working.
