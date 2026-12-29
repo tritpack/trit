@@ -1,46 +1,46 @@
-# Local comparison
+# local comparison
 
-Use the [public corpus comparison](CORPUS.md) for paired CLI benchmarks on real logs, JSONL, source code, Silesia and enwik8.
+use the [public corpus comparison](CORPUS.md) for paired cli benchmarks on real logs, jsonl, source code, silesia and enwik8.
 
-See [fast mode in v1.7](V17.md) and [the v1.6 speed comparison](SPEED.md).
+see [fast mode in v1.7](V17.md) and [the v1.6 speed comparison](SPEED.md).
 
-The two builds are commit `bc1d778` and commit `e2b1edb`, compiled with Rust 1.99.1
-using the locked release profile on arm64 macOS 27.2. Results cover specific
-workloads. These are separate from the published Canterbury measurements.
+the numbers below compare `bc1d778` and `e2b1edb` on arm64 macos 27.2.
+both used rust 1.99.1 and the locked release profile. the canterbury
+numbers in the main readme come from a separate run.
 
-## Baseline codec on a 256 KiB JSONL prefix
+## baseline codec on a 256 kib jsonl prefix
 
-| Metric | Original | Updated |
+| metric | original | updated |
 | --- | ---: | ---: |
-| Archive bytes | 7,976 | 7,976 |
-| Encode MB/s | 4.15 | 5.88 |
-| Decode MB/s | 3.16 | 4.18 |
-| Peak encode MiB | 43.05 | 26.64 |
-| Peak decode MiB | 35.19 | 19.80 |
+| archive bytes | 7,976 | 7,976 |
+| encode mb/s | 4.15 | 5.88 |
+| decode mb/s | 3.16 | 4.18 |
+| peak encode mib | 43.05 | 26.64 |
+| peak decode mib | 35.19 | 19.80 |
 
 ```mermaid
 xychart-beta
-    title "Baseline peak RSS on 256 KiB JSONL (lower is better)"
-    x-axis ["Encode before", "Encode after", "Decode before", "Decode after"]
-    y-axis "MiB" 0 --> 48
+    title "baseline peak rss on 256 kib jsonl (lower is better)"
+    x-axis ["encode before", "encode after", "decode before", "decode after"]
+    y-axis "mib" 0 --> 48
     bar [43.05, 26.64, 35.19, 19.80]
 ```
 
-[All modes](comparison.csv) include a small Markdown document where process
-startup matters. On JSONL, best mode saved 347 bytes over baseline but took
-over twice as long to encode. [Thread scaling](scaling.csv) uses the first
-16 MiB of the same repetitive records. Fast compression plateaued near four
-workers. Four-thread decoding dropped from 435.82 to 387.78 MB/s in this run.
-Results varied across runs, so these numbers do not establish a general
-fast-mode speedup. Test a representative corpus before choosing a preset.
+[all modes](comparison.csv) include a small markdown document where process
+startup matters. on jsonl, best mode saved 347 bytes over baseline but took
+over twice as long to encode. [thread scaling](scaling.csv) uses the first
+16 mib of the same repetitive records. fast compression plateaued near four
+workers. four-thread decoding dropped from 435.82 to 387.78 mb/s in this run.
+results varied across runs, so these numbers do not establish a general
+fast-mode speedup. test a representative corpus before choosing a preset.
 
-## Reproduction
+## run it yourself
 
-Run from the repository root with Python 3 and GNU time on Linux or the system
-time utility on macOS. Set ORIGINAL to a release binary built from bc1d778.
-The script alternates build order, includes process startup and file I/O,
-checks decoded bytes, reports median times and takes maximum peak RSS.
-Files are measured individually. Keep enough free space for an archive and
+run from the repository root with python 3 and gnu time on linux or the system
+time utility on macos. set `ORIGINAL` to a release binary built from bc1d778.
+the script alternates build order, includes process startup and file i/o,
+checks decoded bytes, reports median times and takes maximum peak rss.
+files are measured individually. keep enough free space for an archive and
 one restored copy of the largest file, plus any archival temporary data.
 
 ```sh
@@ -62,16 +62,16 @@ python3 scripts/scale.py "$D/jobs.jsonl" \
   --binary original "$ORIGINAL" --binary updated target/release/trit
 ```
 
-For longer runs, pass local Silesia files, enwik8, enwik9, database exports,
+for longer runs, pass local silesia files, enwik8, enwik9, database exports,
 source tarballs or already compressed media as the positional files.
-Use `--binary local target/release/trit` alone to measure one build.
+use `--binary local target/release/trit` alone to measure one build.
 
-## Single-stream model profile
+## single-stream model profile
 
-The separate release microbenchmarks ran with the bundled 64-dimensional
-legacy model. The state update, readout and gate took 2,435 of 4,723
-instrumented ns/byte. Peak throughput over five trials was 207,703 bytes/s.
-This measures an isolated predictor, distinct from the smaller four-stream
+the separate release microbenchmarks ran with the bundled 64-dimensional
+legacy model. the state update, readout and gate took 2,435 of 4,723
+instrumented ns/byte. peak throughput over five trials was 207,703 bytes/s.
+this measures an isolated predictor, distinct from the smaller four-stream
 model used by the current best preset.
 
 ```sh

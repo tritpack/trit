@@ -1,19 +1,19 @@
 # trit architecture
 
-## Archival candidate selection
+## archival candidate selection
 
 ```mermaid
 flowchart LR
-    A[Raw chunk] --> B[Stored bytes]
-    A --> C[Baseline model]
-    A --> D{All samples noisy?}
-    D -->|No| E[Four ternary streams]
-    E --> F[Adaptive probabilities]
-    F --> G[Binary rANS]
+    A[raw chunk] --> B[stored bytes]
+    A --> C[baseline model]
+    A --> D{all samples noisy?}
+    D -->|no| E[four ternary streams]
+    E --> F[adaptive probabilities]
+    F --> G[binary rans]
     C --> G
-    B --> H[Smallest valid payload]
+    B --> H[smallest valid payload]
     G --> H
-    H --> I[Frame with CRC32C]
+    H --> I[frame with crc32c]
 ```
 
 ## codec modes
@@ -24,40 +24,41 @@ speed and archival density.
 
 ### fast everyday mode (v1.7, default)
 
-The default encoder uses 1 MiB chunks (`chunk_log2 = 20`) and format 1.7
-(chunk mode 7). The standard LZ77 search checks the two most recent match
+the default encoder uses 1 mib chunks (`chunk_log2 = 20`) and format 1.7
+(chunk mode 7). the standard lz77 search checks the two most recent match
 distances, a two-entry 4-byte hash bucket and a separate 8-byte probe.
-Repeat matches can be as short as three bytes. The parser looks one byte
+repeat matches can be as short as three bytes. the parser looks one byte
 ahead for a longer match.
 
-For chunks of at least 64 KiB, the v1.7 writer samples 2 KiB at each end.
-If the two samples disagree it checks the middle. Two votes select a
-specialized search. Otherwise the chunk keeps the standard search.
-Samples containing a zero byte vote for the standard search to preserve
-short matches in padded binary fields. Other samples compare 8-byte
-windows at a stride of two bytes, counting
-only exact, nonzero repeats in a 512-entry table.
+for chunks of at least 64 kib, the v1.7 writer samples 2 kib at each end.
+if the two samples disagree it checks the middle. two votes select a
+specialized search. otherwise the chunk keeps the standard search.
+samples containing a zero byte vote for the standard search to preserve
+short matches in padded binary fields. other samples compare 8-byte
+windows every two bytes. a 512-entry table counts exact, nonzero repeats.
 
-- At 512 or more hits, the parser probes all three recent distances.
-  Reusing a distance saves explicit offset bits on repeating records.
-- At 128 to 511 hits with at most 32 distinct bytes, the parser omits the
-  4-byte table. In a small alphabet, coding a few literals can cost less
-  than specifying a distant match. Repeat offsets remain available.
+- at 512 or more hits, the parser probes all three recent distances.
+  reusing a distance saves explicit offset bits on repeating records.
+- at 128 to 511 hits with at most 32 distinct bytes, the parser omits the
+  4-byte table. in a small alphabet, coding a few literals can cost less
+  than specifying a distant match. repeat offsets remain available.
 
-The encoder selects a loop once per chunk. No strategy identifier is needed
-in the archive. The literal stream and the three sequence streams use
-independent 10-bit four-way byte rANS coders. The writer packs extra bits
-separately and stores the original chunk if coding saves no space.
+the encoder selects a loop once per chunk. no strategy identifier is needed
+in the archive. the literal stream and the three sequence streams use
+independent 10-bit four-way byte rans coders. the writer packs extra length
+and offset bits in a 64-bit buffer. it writes four bytes at a time in
+little-endian order and only the bytes it needs at the end. if compression
+saves no space, trit stores the original chunk.
 
-Level 6 also tries a second parse using a larger table, exhaustive position
+level 6 also tries a second parse using a larger table, exhaustive position
 sampling between matches and a lazy match score that estimates six bits per
-literal saved minus explicit offset bits. The encoder compares actual payload
-lengths and keeps the original parse on ties. Both use the same decoder.
+literal saved minus explicit offset bits. the encoder compares actual payload
+lengths and keeps the original parse on ties. both use the same decoder.
 
-Format 1.7 uses a streaming BLAKE3 digest of the raw bytes in chunk order.
-The v1.6 compatibility writer always uses the standard search and writes
-mode 6 with a SHA-256 trailer. Both formats support all three recent
-distances and use the same LZ77 payload layout.
+format 1.7 uses a streaming blake3 digest of the raw bytes in chunk order.
+the v1.6 compatibility writer always uses the standard search and writes
+mode 6 with a sha-256 trailer. both formats support all three recent
+distances and use the same lz77 payload layout.
 
 ### legacy fast mode (v1.3)
 
@@ -138,13 +139,15 @@ and links it to the integer reference.
 each mode picks the smallest valid representation per chunk, with ties favoring
 the lower mode number:
 
-- default (`trit`): mode 6 or stored (mode 0).
+- default (`trit`) and `-6` use mode 7 or store the chunk (mode 0).
+- `--compat` uses mode 6 or stores the chunk (mode 0).
 - `--baseline`: mode 1 or stored (mode 0).
 - `--weights`: stored (mode 0), mode 1, or mode 2.
 - `--best`: stored (mode 0), mode 1, or mode 5.
 
-before trying any ssm candidate (`--best` or `--weights`), an 8 KiB probe at the start, middle and end checks the chunk's order-0 collision probability and four-byte window
-repeats. if all samples look incompressible, the encoder skips ssm
+before trying the ssm (`--best` or `--weights`), trit samples 8 kib at the
+start, middle and end of the chunk. it checks the order-0 collision
+probability and counts repeated four-byte windows. if all samples look incompressible, the encoder skips ssm
 initialization and encoding for that chunk and still chooses between baseline
 and stored. stored chunks can still be larger than the original after archive
 framing. the decoder only runs the model selected by each chunk.
@@ -160,32 +163,32 @@ workers own separate model state, and chunks are written in input order
 regardless of thread count. see the [archive format](FORMAT.md) for framing
 details.
 
-## Scheduling and verification
+## scheduling and verification
 
-Fast compression keeps at most one reusable chunk per worker in flight.
-The caller submits each chunk as it is read, takes results in input order,
-updates the archive digest, writes the frame and refills its buffer. A short
-first chunk or one worker runs inline. Modeled compression and decompression
+fast compression keeps at most one reusable chunk per worker in flight.
+the caller submits each chunk as it is read, takes results in input order,
+updates the archive digest, writes the frame and refills its buffer. a short
+first chunk or one worker runs inline. modeled compression and decompression
 use ordered batches, creating threads only when there is parallel work.
-On a failed write the receivers are dropped and outstanding tasks finish
+on a failed write the receivers are dropped and outstanding tasks finish
 before the error returns.
 
-When there are at least two workers per chunk, a mode 5 frame of at least
-64 KiB can split its four streams across spare workers. Encoding can score
-the baseline at the same time. The baseline still wins equal-sized ties.
-Mode 6 and 7 payloads of at least 128 KiB can decode the literal and three sequence
-streams concurrently before replaying the LZ77 matches. CRC32C is checked
-after reconstruction. Thread counts never change the archive layout.
+when there are at least two workers per chunk, a mode 5 frame of at least
+64 kib can split its four streams across spare workers. encoding can score
+the baseline at the same time. the baseline still wins equal-sized ties.
+mode 6 and 7 payloads of at least 128 kib can decode the literal and three sequence
+streams concurrently before replaying the lz77 matches. crc32c is checked
+after reconstruction. thread counts never change the archive layout.
 
-The v1.6 compatibility writer and older formats use ring's SHA-256 backend.
-The v1.7 reader and writer compute BLAKE3 over the same uncompressed bytes.
-If a pool of at least three workers already exists, chunks of at least
-512 KiB use BLAKE3’s parallel update in that pool. Smaller chunks and
-single-threaded runs use the serial update. Chunks enter the digest in
+the v1.6 compatibility writer and older formats use ring's sha-256 backend.
+the v1.7 reader and writer compute blake3 over the same uncompressed bytes.
+if a pool of at least three workers already exists, chunks of at least
+512 kib use blake3’s parallel update in that pool. smaller chunks and
+single-threaded runs use the serial update. chunks enter the digest in
 file order in both cases.
-The NEON model kernel converts decay from Q15 to Q31 and uses a rounded
-doubling multiply-high. The narrow path requires an absolute input update
-of at most 32,768. Larger values use wide arithmetic. NEON encoding can
+the neon model kernel converts decay from q15 to q31 and uses a rounded
+doubling multiply-high. the narrow path requires an absolute input update
+of at most 32,768. larger values use wide arithmetic. neon encoding can
 share initial predictor work between the first stream and baseline, while
 single-thread decoding can evaluate four streams in a batch.
 
@@ -196,7 +199,7 @@ vector ssm inference with generated weights on one xeon core, where the best of
 five trials improved from 44.382 to 169.134 kb/s across two optimization
 rounds. the optimized path caches first-layer projections by byte because they
 depend only on the embedding and fixed weights, and uses avx2 vector kernels on
-x86-64, NEON on ARM64 and portable integer fallbacks. tests compare every optimized
+x86-64, neon on arm64 and portable integer fallbacks. tests compare every optimized
 path against the scalar reference equations.
 
 v1.3 through v1.6 moved the end-to-end bottlenecks at both tiers:

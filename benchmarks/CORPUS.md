@@ -1,9 +1,8 @@
-# Public corpus comparison
+# public corpus comparison
 
-Run the candidate and a compatible base build on the same host. Start with
-a small comparison from the candidate checkout. This requires Python 3.9+,
-Git, Rust, curl and Zstd on Linux or macOS. Linux also requires GNU
-time at `/usr/bin/time`.
+this compares your checkout with `24e9ec3` and zstd on the same machine.
+start with logs, github events and the rust source. you need python 3.9+,
+git, rust, curl and zstd. on linux you also need gnu time at `/usr/bin/time`.
 
 ```sh
 D=$(mktemp -d)
@@ -16,53 +15,53 @@ python3 -B benchmarks/corpus.py --cache "$D/files" --fetch \
   --only events logs source --runs 5 > "$D/results.csv"
 ```
 
-Omit `--only` for all 16 samples. Add `--levels 1 3 6 12 19` for a Zstd
-sweep. The default compares Zstd -3 at one, four and automatic threads.
-Use `--threads 1 4 0` to specify those settings explicitly or pass
-`--levels` without numbers for a Trit-only retest. Use a fresh cache or
-omit `--fetch` to require existing, hash-verified files. Every run prints
-the platform and tool version on stderr. Record both Trit revisions too.
+omit `--only` for all 16 samples. add `--levels 1 3 6 12 19` for a zstd
+sweep. the default compares zstd -3 at one, four and automatic threads.
+use `--threads 1 4 0` to specify those settings explicitly or pass
+`--levels` without numbers for a trit-only retest. use a fresh cache or
+omit `--fetch` to require existing, hash-verified files. every run prints
+the platform and tool version on stderr. record both trit revisions too.
 
-## Inputs
+## inputs
 
-[The manifest](corpus.json) pins download URLs and SHA-256 hashes. Only
-`--fetch` makes network requests. Cache inputs outside the repository.
-The full download is about 110 MB. Data stays in the local cache or
-temporary files. Benchmark reports contain sizes, input hashes and timings.
+[the manifest](corpus.json) pins download urls and sha-256 hashes. only
+`--fetch` makes network requests. cache inputs outside the repository.
+the full download is about 110 mb. data stays in the local cache or
+temporary files. benchmark reports contain sizes, input hashes and timings.
 
-- `events` uses the full first hour of 2015 from [GH Archive](https://www.gharchive.org/).
-- `logs` joins BGL, HDFS, Hadoop, OpenStack and Spark 2K samples from
-  [Loghub](https://github.com/logpai/loghub/tree/dd61d0952749ee7963bde24220d1be5ede023033)
+- `events` uses the full first hour of 2015 from [gh archive](https://www.gharchive.org/).
+- `logs` joins bgl, hdfs, hadoop, openstack and spark 2k samples from
+  [loghub](https://github.com/logpai/loghub/tree/dd61d0952749ee7963bde24220d1be5ede023033)
   in filename order, with a newline between samples.
-- `source` joins Rust files under the candidate's crate source directories
-  in path order. Use a clean checkout and compare the reported input hashes.
-- [Silesia](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia) contributes
+- `source` joins rust files under the candidate's crate source directories
+  in path order. use a clean checkout and compare the reported input hashes.
+- [silesia](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia) contributes
   12 individual files, including the `osdb` database and `mozilla` binaries.
-- [enwik8](https://mattmahoney.net/dc/textdata.html) contributes 100 MB of XML.
-  If the original download fails or differs, the runner tries a DeepAI
-  mirror with the same required SHA-256. A bad local cache still fails.
+- [enwik8](https://mattmahoney.net/dc/textdata.html) contributes 100 mb of xml.
+  if the original download fails or differs, the runner tries a deepai
+  mirror with the same required sha-256. a bad local cache still fails.
 
-## Interpreting results
+## reading the results
 
-The runner rotates program order, excludes a warmup from each timing
-and reports median elapsed throughput in decimal MB/s, median archive size
-(lower median for even counts) and peak process RSS in MiB. On Linux, GNU
-time measures RSS during warmup to avoid counting the Python runner's memory.
-On macOS, RSS includes warmup and all timed trials. Timing includes
-startup and file I/O. It excludes verification. Each output must match the
-input hash. Each Trit build must decode the other build's first archive and
-emit identical bytes on every repeat and thread setting. Builds may choose
-different encodings. Zero means automatic worker selection. Zstd uses its
-normal single-thread decoder. Thread columns describe requested settings,
-not measured CPU utilization.
+the runner rotates program order, excludes a warmup from each timing
+and reports median elapsed throughput in decimal mb/s, median archive size
+(lower median for even counts) and peak process rss in mib. on linux, gnu
+time measures rss during warmup to avoid counting the python runner's memory.
+on macos, rss includes warmup and all timed trials. timing includes
+startup and file i/o. it excludes verification. each output must match the
+input hash. each trit build must decode the other build's first archive and
+emit identical bytes on every repeat and thread setting. builds may choose
+different encodings. zero means automatic worker selection. zstd uses its
+normal single-thread decoder. thread columns describe requested settings,
+not measured cpu utilization.
 
-Compare rates only within a host and configuration. For combined rates,
-divide total input bytes by summed elapsed times. Recheck regressions above
-5% in speed or 1% in size with more runs. Small files are sensitive to
-process startup. Keep results from runs with different sample hashes apart.
+compare rates only within a host and configuration. for combined rates,
+divide total input bytes by summed elapsed times. recheck regressions above
+5% in speed or 1% in size with more runs. small files are sensitive to
+process startup. keep results from runs with different sample hashes apart.
 
-Include `[corpus]` in a pull request title when opening it or pushing a
-revision to opt into the Ubuntu comparison. It benchmarks the PR merge
-against the base revision. It also compares five Zstd levels with automatic
-thread selection on events, logs, source and osdb. It uploads CSVs and commit IDs as the
-`corpus-comparison` artifact. No input files are uploaded.
+put `[corpus]` in the pr title before opening it or pushing a commit.
+github actions then compares the merge with the base commit on ubuntu.
+it also runs five zstd levels on events, logs, source and osdb with automatic
+thread selection. the `corpus-comparison` artifact contains the csvs and
+commit ids. the input files stay on the runner.

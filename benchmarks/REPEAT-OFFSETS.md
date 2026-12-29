@@ -1,44 +1,45 @@
-# Adaptive match search in Trit v1.7
+# picking a match search for format 1.7
 
-On 16 MiB of synthetic request logs, the adaptive encoder reduced archive
+on 16 mib of synthetic request logs, the adaptive encoder reduced archive
 size by 12.7% and increased compression throughput by 26.4% compared with
-`24e9ec3`. On synthetic JSONL job records, it saved 25.7% at a 2.8% cost
-in compression throughput. [Match selection](../ARCHITECTURE.md#fast-everyday-mode-v17-default)
-depends on the data. The decoder accepts both encodings.
+`24e9ec3`. on synthetic jsonl job records, it saved 25.7% at a 2.8% cost
+in compression throughput. [match selection](../ARCHITECTURE.md#fast-everyday-mode-v17-default)
+depends on the data. the decoder accepts both encodings.
 
-## Archive size in bytes
+## archive size in bytes
 
-| Input | Previous Trit | Adaptive Trit | Zstd -3 |
+| input | previous trit | adaptive trit | zstd -3 |
 | --- | ---: | ---: | ---: |
-| Rust source, 350,568 B | 88,667 | 88,667 | 88,042 |
-| Job records, 16 MiB | 486,842 | 361,754 | 389,801 |
-| Request logs, 16 MiB | 4,992,775 | 4,360,666 | 4,680,500 |
-| Random bytes, 8 MiB | 8,388,799 | 8,388,799 | 8,388,814 |
+| rust source, 350,568 b | 88,667 | 88,667 | 88,042 |
+| job records, 16 mib | 486,842 | 361,754 | 389,801 |
+| request logs, 16 mib | 4,992,775 | 4,360,666 | 4,680,500 |
+| random bytes, 8 mib | 8,388,799 | 8,388,799 | 8,388,814 |
 
-## Compression / extraction in MB/s
+## compression / extraction in mb/s
 
-| Input | Previous Trit | Adaptive Trit | Zstd -3 |
+| input | previous trit | adaptive trit | zstd -3 |
 | --- | ---: | ---: | ---: |
-| Rust source | 62 / 75 | 60 / 73 | 62 / 71 |
-| Job records | 1,746 / 1,283 | 1,697 / 1,313 | 1,541 / 1,182 |
-| Request logs | 966 / 1,259 | 1,222 / 1,349 | 705 / 1,004 |
-| Random bytes | 1,039 / 1,050 | 1,053 / 1,221 | 988 / 1,354 |
+| rust source | 62 / 75 | 60 / 73 | 62 / 71 |
+| job records | 1,746 / 1,283 | 1,697 / 1,313 | 1,541 / 1,182 |
+| request logs | 966 / 1,259 | 1,222 / 1,349 | 705 / 1,004 |
+| random bytes | 1,039 / 1,050 | 1,053 / 1,221 | 988 / 1,354 |
 
-The tables use automatic threading for both compressors. Extraction uses
-Trit's automatic workers and Zstd's usual decoder. Rates are decimal MB/s
-of original input and include process startup and file I/O. See the
+the tables use automatic threading for both compressors. extraction uses
+trit's automatic workers and zstd's usual decoder. rates are decimal mb/s
+of original input and include process startup and file i/o. see the
 [raw measurements](repeat-offsets.csv) for peak memory and single-thread
-performance. Zstd compressed both structured samples faster on one thread.
+performance. zstd compressed both structured samples faster on one thread.
 
-The gain on job records depends on their repeating fields. Other inputs can
-grow slightly. A separate size check across all 11 pinned Canterbury files
-gave the same total for both Trit versions (678,068 bytes). Treat small
-timing differences cautiously, especially for short inputs.
+the job records repeat the same fields over and over. real logs vary more.
+some files get bigger. both versions compressed the 11 pinned canterbury
+files to 678,068 bytes in total. small timing differences on short files
+can come from startup alone.
 
-## Reproduce
+## run it yourself
 
-Run from the candidate checkout with Python 3.9+, Zstd and Rust installed.
-The measurements used arm64 macOS, Rust 1.99.1 and Zstd 1.5.7. The input
+run from `86d1933` for the original comparison. later builds changed the
+search for binary data. you need python 3.9+, zstd and rust.
+the measurements used arm64 macos, rust 1.99.1 and zstd 1.5.7. the input
 tree is pinned to the same commit used in earlier benchmarks.
 
 ```sh
@@ -52,7 +53,7 @@ python3 benchmarks/speed.py --tree "$D/input" --runs 15 --fast-only --compare-si
   --before "$D/base/release/trit" --after "$D/candidate/release/trit"
 ```
 
-The script takes the median of fifteen trials after warmup and rotates program
-order. It verifies every extraction and checks archive repeatability for
-each build at each thread count. Omit `--compare-sizes` to require identical
+the script takes the median of fifteen trials after warmup and rotates program
+order. it verifies every extraction and checks archive repeatability for
+each build at each thread count. omit `--compare-sizes` to require identical
 archives across both builds.

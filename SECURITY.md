@@ -1,15 +1,20 @@
-# Security reports
+# reporting a security issue
 
-Use GitHub's private vulnerability reporting option in the repository's
-Security tab if available. If unavailable, open a public issue asking for
-a private contact without disclosing sensitive details. Include the affected
-revision, OS, command and a minimal non-sensitive reproducer in the private report.
+use private vulnerability reporting in the repo's security tab if it's
+available. otherwise open an issue asking for a private contact. keep the
+details out of the public issue.
 
-## Checking archives
+in the private report, include the revision, os, command and the smallest
+example that reproduces the problem. leave out sensitive data.
 
-Use `trit -t file.trit` to validate an entire stream before consuming it.
-The checksums detect corruption. They do not authenticate the sender.
-File extraction publishes the destination after verification. Output to
-stdout may already contain bytes if a later check fails. For untrusted inputs,
-use a separate working directory and system resource limits. The CLI memory
-budget estimates parallelism and cannot enforce process-wide limits.
+## checking archives
+
+`trit -t file.trit` checks the entire archive. checksums can catch
+corruption. they can't tell you who sent the file.
+
+when extracting to a path, trit verifies the archive before putting the
+file in place. a pipe can receive data before a later check fails.
+
+for untrusted input, use a separate working directory and set resource
+limits through the os. `--memory-limit` controls how many workers trit
+starts. it can't cap the memory used by the whole process.

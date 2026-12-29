@@ -1,55 +1,55 @@
-# Apple Silicon speed comparison
+# apple silicon speed comparison
 
-The v1.6 default in `7643ede` more than doubled throughput in both directions on
-16 MiB of generated logs and JSONL. It also kept every compared Trit archive
-byte-identical to the previous branch build. Results are specific to these
-files and this machine. Small margins can change with machine load.
+the format 1.6 writer in `7643ede` more than doubled throughput in both directions on
+16 mib of generated logs and jsonl. it also kept every compared trit archive
+byte-identical to the previous branch build. results are specific to these
+files and this machine. small margins can change with machine load.
 
-## Everyday compression
+## everyday compression
 
-All rates are decimal MB/s of original input. Each cell gives encode / decode.
-Automatic worker selection was enabled for compression. Trit used automatic
-workers for extraction and Zstd used its regular decoder.
+all rates are decimal mb/s of original input. each cell gives encode / decode.
+automatic worker selection was enabled for compression. trit used automatic
+workers for extraction and zstd used its regular decoder.
 
-| Input | Previous Trit | Updated Trit | Zstd -3 | Trit bytes | Zstd bytes |
+| input | previous trit | updated trit | zstd -3 | trit bytes | zstd bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust source, 350,568 B | 76 / 94 | 89 / 118 | 87 / 104 | 88,667 | 88,042 |
-| Job records, 16 MiB | 461 / 410 | 1,246 / 1,032 | 1,795 / 1,335 | 486,842 | 389,801 |
-| Request logs, 16 MiB | 350 / 399 | 724 / 938 | 701 / 1,019 | 4,992,775 | 4,680,500 |
-| Random bytes, 8 MiB | 341 / 407 | 754 / 837 | 1,000 / 1,194 | 8,388,799 | 8,388,814 |
+| rust source, 350,568 b | 76 / 94 | 89 / 118 | 87 / 104 | 88,667 | 88,042 |
+| job records, 16 mib | 461 / 410 | 1,246 / 1,032 | 1,795 / 1,335 | 486,842 | 389,801 |
+| request logs, 16 mib | 350 / 399 | 724 / 938 | 701 / 1,019 | 4,992,775 | 4,680,500 |
+| random bytes, 8 mib | 341 / 407 | 754 / 837 | 1,000 / 1,194 | 8,388,799 | 8,388,814 |
 
-Trit edged ahead on request-log encoding in this run. Zstd decoded those
-logs faster and saved another 312,275 bytes. Zstd also performed better on
-the larger JSONL file. Process startup has a substantial effect on the small
-source sample. Use the [full measurements](speed.csv) for single-thread rates
+trit compressed the request logs a little faster here. zstd decoded those
+logs faster and saved another 312,275 bytes. zstd also performed better on
+the larger jsonl file. process startup has a substantial effect on the small
+source sample. use the [full measurements](speed.csv) for single-thread rates
 and peak memory, including cases where one thread outperforms automatic sizing.
 
-## Archival compression
+## archival compression
 
-Four workers were requested from both encoders. Zstd used its usual decoder.
+four workers were requested from both encoders. zstd used its usual decoder.
 
-| Input | Previous best | Updated best | Zstd -19 | Trit bytes | Zstd bytes |
+| input | previous best | updated best | zstd -19 | trit bytes | zstd bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust source, 350,568 B | 1.62 / 3.20 | 5.07 / 3.72 | 6.18 / 95.70 | 70,682 | 71,515 |
-| Job records, 256 KiB | 2.51 / 3.42 | 5.50 / 10.90 | 1.42 / 73.49 | 7,629 | 9,867 |
+| rust source, 350,568 b | 1.62 / 3.20 | 5.07 / 3.72 | 6.18 / 95.70 | 70,682 | 71,515 |
+| job records, 256 kib | 2.51 / 3.42 | 5.50 / 10.90 | 1.42 / 73.49 | 7,629 | 9,867 |
 
-The JSONL sample selected the ternary model. Trit used 22.7% fewer bytes than
-Zstd -19 and encoded faster, while Zstd extracted about 6.7 times as fast.
-The Rust sample selected the baseline codec, which decodes one bit at a time
-within a chunk. Parallel candidate selection speeds up encoding in both cases.
+the jsonl sample selected the ternary model. trit used 22.7% fewer bytes than
+zstd -19 and encoded faster, while zstd extracted about 6.7 times as fast.
+the rust sample selected the baseline codec, which decodes one bit at a time
+within a chunk. parallel candidate selection speeds up encoding in both cases.
 
-The one-thread default for `--best` still limits memory. On Rust source the
-update raised single-thread encoding from 1.62 to 2.19 MB/s and reduced peak
-encode RSS from 56.28 to 35.95 MiB. On the JSONL sample peak encode RSS fell
-from 47.14 to 33.02 MiB. Try `--best --threads 4` when more memory is available.
+the one-thread default for `--best` still limits memory. on rust source the
+update raised single-thread encoding from 1.62 to 2.19 mb/s and reduced peak
+encode rss from 56.28 to 35.95 mib. on the jsonl sample peak encode rss fell
+from 47.14 to 33.02 mib. try `--best --threads 4` when more memory is available.
 
-## Reproduction
+## run it yourself
 
-The comparison uses macOS 27.2 arm64, Rust 1.99.1, the release LTO profile,
-Zstd 1.5.7 and the previous local commit `e2b1edb`. The two builds share the
-same package version. Run from the root of this checkout in the local repository, with
-Python 3.9 or newer, Git, Zstd and Rust installed. The script also works on
-Linux. The table above measures only Apple Silicon.
+the comparison uses macos 27.2 arm64, rust 1.99.1, the release lto profile,
+zstd 1.5.7 and commit `e2b1edb`. both builds report the
+same version. run these commands from the repo root with
+python 3.9 or newer, git, zstd and rust installed. the script also works on
+linux. the table above measures only apple silicon.
 
 ```sh
 D=$(mktemp -d)
@@ -62,18 +62,18 @@ python3 benchmarks/speed.py --tree "$D" --before "$D/build/release/trit" \
   --after "$D/new/release/trit" --runs 7 > "$D/speed.csv"
 ```
 
-The previous repository snapshot supplies the Rust sources. The other
+the previous repository snapshot supplies the rust sources. the other
 inputs are deterministic synthetic workloads from [speed.py](speed.py).
-Each build gets one warmup, followed by seven timed file-to-file round trips
-with rotating build order. The script measures elapsed process time including
-startup, I/O and checksums, divides the source length by median elapsed time,
-and reports maximum per-process RSS via wait4. Every decoded file is compared
-against its input. The two Trit archives must match byte for byte within
-each workload and worker setting. Neither program is asked to force a disk
-flush. These are warm-cache CLI measurements.
+each build gets one warmup, followed by seven timed file-to-file round trips
+with rotating build order. the script measures elapsed process time including
+startup, i/o and checksums, divides the source length by median elapsed time,
+and reports maximum per-process rss via wait4. every decoded file is compared
+against its input. the two trit archives must match byte for byte within
+each workload and worker setting. neither program is asked to force a disk
+flush. these are warm-cache cli measurements.
 
-A worker count of 0 requests Trit `--threads 0` or Zstd `-T0`. One requests
-Trit `--threads 1` or Zstd `--single-thread` for encoding. Mode labels in the
-CSV identify the comparison group. The Zstd build column specifies its actual
-level. The Canterbury endpoint returned HTTP 503, so this run is independent
-of the historical Canterbury results.
+a worker count of 0 requests trit `--threads 0` or zstd `-T0`. one requests
+trit `--threads 1` or zstd `--single-thread` for encoding. mode labels in the
+csv identify the comparison group. the zstd build column specifies its actual
+level. the canterbury endpoint returned http 503, so this run is independent
+of the historical canterbury results.
