@@ -61,11 +61,7 @@ impl FastEncoder {
         self.ml_codes.clear();
         self.of_codes.clear();
         self.extra_bits.clear();
-        let mut bits = BitWriter {
-            bytes: &mut self.extra_bits,
-            buf: 0,
-            count: 0,
-        };
+        let mut bits = BitWriter::new(&mut self.extra_bits);
         let (mut anchor, mut pos, mut no_match) = (0, 0, 0);
         let scan_end = raw.len().saturating_sub(PROBE_BYTES - 1);
         while pos < scan_end {
@@ -168,7 +164,7 @@ pub(super) fn match_tail(raw: &[u8], prev: usize, pos: usize) -> usize {
 
 pub(super) struct BitWriter<'a> {
     bytes: &'a mut Vec<u8>,
-    buf: u32,
+    buf: u64,
     count: u32,
 }
 
@@ -182,19 +178,24 @@ impl<'a> BitWriter<'a> {
     }
 
     pub(super) fn put(&mut self, value: usize, width: u32) {
-        self.buf |= (value as u32) << self.count;
+        // A field adds at most MAX_CHUNK_LOG2 bits to at most 31 pending
+        // bits, so one 32-bit flush always leaves room for the next field.
+        debug_assert!(width <= u32::from(MAX_CHUNK_LOG2));
+        debug_assert!(value < (1 << width));
+        self.buf |= (value as u64) << self.count;
         self.count += width;
-        while self.count >= 8 {
-            self.bytes.push(self.buf as u8);
-            self.buf >>= 8;
-            self.count -= 8;
+        if self.count >= 32 {
+            self.bytes
+                .extend_from_slice(&(self.buf as u32).to_le_bytes());
+            self.buf >>= 32;
+            self.count -= 32;
         }
     }
 
     pub(super) fn finish(self) {
-        if self.count != 0 {
-            self.bytes.push(self.buf as u8);
-        }
+        let tail = (self.buf as u32).to_le_bytes();
+        self.bytes
+            .extend_from_slice(&tail[..self.count.div_ceil(8) as usize]);
     }
 }
 
@@ -366,6 +367,33 @@ fn copy_match(raw: &mut [u8], src: usize, dst: usize, len: usize, offset: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_bits_match_lsb_first_packing_at_every_word_boundary() {
+        for pending in 0..32 {
+            for width in 0..=u32::from(MAX_CHUNK_LOG2) {
+                let mut bytes = Vec::new();
+                let mut writer = BitWriter::new(&mut bytes);
+                let mut expected = 0u128;
+                let mut position = 0u32;
+                // Fill a partial word, cross it with a variable-width field,
+                // then exercise the carry through several more flushes.
+                for n in [pending / 2, pending - pending / 2, width, 22, 19, 21, 2] {
+                    let value = 0x35_a6b7 & ((1usize << n) - 1);
+                    writer.put(value, n);
+                    expected |= (value as u128) << position;
+                    position += n;
+                }
+                writer.finish();
+                let len = position.div_ceil(8) as usize;
+                assert_eq!(
+                    bytes,
+                    &expected.to_le_bytes()[..len],
+                    "pending={pending}, width={width}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn match_probe_distinguishes_short_matches_from_lazy_candidates() {
