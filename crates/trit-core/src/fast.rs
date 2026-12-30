@@ -209,12 +209,66 @@ pub(super) fn encode_length(value: usize, limit: usize, bits: &mut BitWriter<'_>
     }
 }
 
+// the buffered reader refills a word at a time. arm64 reads directly
+// from the input instead, so it only needs a bit offset.
+#[cfg(not(target_arch = "aarch64"))]
+pub(super) struct BitReader<'a> {
+    bytes: &'a [u8],
+    buf: u64,
+    count: u32,
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+impl<'a> BitReader<'a> {
+    pub(super) fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            buf: 0,
+            count: 0,
+        }
+    }
+
+    pub(super) fn is_finished(&self) -> bool {
+        self.bytes.is_empty() && self.count < 8 && self.buf == 0
+    }
+
+    pub(super) fn value(&mut self, width: u32) -> io::Result<usize> {
+        if width > u32::from(MAX_CHUNK_LOG2) {
+            return Err(invalid("invalid fast chunk sequence code"));
+        }
+        if self.count < width {
+            if let Some((word, rest)) = self.bytes.split_first_chunk::<4>() {
+                self.bytes = rest;
+                self.buf |= u64::from(u32::from_le_bytes(*word)) << self.count;
+                self.count += 32;
+            } else {
+                while self.count < width {
+                    let (&byte, rest) = self
+                        .bytes
+                        .split_first()
+                        .ok_or_else(|| invalid("truncated fast chunk extra bits"))?;
+                    self.bytes = rest;
+                    self.buf |= u64::from(byte) << self.count;
+                    self.count += 8;
+                }
+            }
+        }
+        let base = 1 << width;
+        let value = base | (self.buf & (base - 1));
+        self.buf >>= width;
+        self.count -= width;
+        Ok(value as usize)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
 pub(super) struct BitReader<'a> {
     bytes: &'a [u8],
     // bits already consumed in the first byte (0..=7)
     skip: u32,
 }
 
+#[cfg(target_arch = "aarch64")]
 impl<'a> BitReader<'a> {
     pub(super) fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, skip: 0 }
@@ -259,7 +313,9 @@ impl<'a> BitReader<'a> {
         last[..self.bytes.len()].copy_from_slice(self.bytes);
         Ok(u32::from_le_bytes(last))
     }
+}
 
+impl BitReader<'_> {
     pub(super) fn length(&mut self, code: u8, limit: u32) -> io::Result<usize> {
         let code = u32::from(code);
         if code < limit {

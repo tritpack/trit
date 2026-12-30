@@ -409,15 +409,18 @@ impl Decoder {
             let src = end
                 .checked_sub(offset)
                 .ok_or_else(|| invalid("invalid fast chunk match offset"))?;
-            // only the real match must fit in the history. copy_within
-            // handles overlap in the extra bytes, which we overwrite later.
-            if lit_len <= 16
+            // arm64 can copy 16 literals and let the speculative suffix
+            // overlap. the real match must still fit in the history.
+            const ARM64: bool = cfg!(target_arch = "aarch64");
+            const LITERALS: usize = if ARM64 { 16 } else { 8 };
+            let min_offset = if ARM64 { match_len } else { 32 };
+            if lit_len <= LITERALS
                 && match_len <= 32
-                && offset >= match_len
+                && offset >= min_offset
                 && end + 32 <= raw.len()
-                && let Some(word) = literals.first_chunk::<16>()
+                && let Some(word) = literals.first_chunk::<LITERALS>()
             {
-                raw[dst..dst + 16].copy_from_slice(word);
+                raw[dst..dst + LITERALS].copy_from_slice(word);
                 literals = &literals[lit_len..];
                 raw.copy_within(src..src + 32, end);
                 dst = end + match_len;

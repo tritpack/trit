@@ -60,8 +60,8 @@ the writer packs extra length and offset bits in a 64-bit buffer.
 it writes four bytes at a time in little-endian order and only the bytes it
 needs at the end.
 
-the decoder reads each extra field from a four-byte window. even a 22-bit
-field starting at bit 7 fits. only the last byte can have padding.
+the decoder buffers extra bits in 32-bit groups. on arm64 it reads a
+four-byte window directly. even a 22-bit field starting at bit 7 fits.
 
 the rans decoder expands each frequency once when it builds the table.
 each state takes zero, one or two bytes from the shared stream.
