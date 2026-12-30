@@ -229,6 +229,7 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    #[inline]
     pub(super) fn value(&mut self, width: u32) -> io::Result<usize> {
         if width > u32::from(MAX_CHUNK_LOG2) {
             return Err(invalid("invalid fast chunk sequence code"));
@@ -240,18 +241,23 @@ impl<'a> BitReader<'a> {
         let word = if let Some(word) = self.bytes.first_chunk::<4>() {
             u32::from_le_bytes(*word)
         } else {
-            if end as usize > self.bytes.len() * 8 {
-                return Err(invalid("truncated fast chunk extra bits"));
-            }
-            let mut last = [0; 4];
-            last[..self.bytes.len()].copy_from_slice(self.bytes);
-            u32::from_le_bytes(last)
+            self.tail(end)?
         };
         let base = 1u32 << width;
         let value = base | ((word >> self.skip) & (base - 1));
         self.bytes = &self.bytes[(end / 8) as usize..];
         self.skip = end % 8;
         Ok(value as usize)
+    }
+
+    #[cold]
+    fn tail(&self, end: u32) -> io::Result<u32> {
+        if end as usize > self.bytes.len() * 8 {
+            return Err(invalid("truncated fast chunk extra bits"));
+        }
+        let mut last = [0; 4];
+        last[..self.bytes.len()].copy_from_slice(self.bytes);
+        Ok(u32::from_le_bytes(last))
     }
 
     pub(super) fn length(&mut self, code: u8, limit: u32) -> io::Result<usize> {

@@ -409,16 +409,15 @@ impl Decoder {
             let src = end
                 .checked_sub(offset)
                 .ok_or_else(|| invalid("invalid fast chunk match offset"))?;
-            // The common case has few literals and a short, distant
-            // match. Copy fixed words into the still-unwritten suffix.
-            // Every speculative byte is overwritten before it is read.
-            if lit_len <= 8
+            // only the real match must fit in the history. copy_within
+            // handles overlap in the extra bytes, which we overwrite later.
+            if lit_len <= 16
                 && match_len <= 32
-                && offset >= 32
+                && offset >= match_len
                 && end + 32 <= raw.len()
-                && let Some(word) = literals.first_chunk::<8>()
+                && let Some(word) = literals.first_chunk::<16>()
             {
-                raw[dst..dst + 8].copy_from_slice(word);
+                raw[dst..dst + 16].copy_from_slice(word);
                 literals = &literals[lit_len..];
                 raw.copy_within(src..src + 32, end);
                 dst = end + match_len;
@@ -536,31 +535,63 @@ mod tests {
 
     #[test]
     fn fixed_width_copy_respects_the_match_and_output_boundaries() {
-        // One literal followed by 31 repeats, then a match 32 bytes back.
-        // Leave eight trailing literals to overwrite the speculative suffix.
-        for len in [23, 24, 25, 31, 32, 33] {
-            let mut payload = [2u32, 9, 10, 3, 3, 3, 1]
-                .into_iter()
-                .flat_map(u32::to_be_bytes)
-                .collect::<Vec<_>>();
-            payload.extend_from_slice(b"\x01atrailend");
-            payload.extend_from_slice(&[1, 1, 0]);
-            payload.extend_from_slice(&[1, 28, len - 3]);
-            payload.extend_from_slice(&[1, 0, 8]);
-            payload.push(0);
-            let mut raw = vec![0x55; 32 + usize::from(len) + 8];
-            Decoder::default()
-                .decode(&payload, &mut raw, false)
-                .unwrap();
-            let (matches, tail) = raw.split_at(raw.len() - 8);
-            assert!(matches.iter().all(|&b| b == b'a'));
-            assert_eq!(tail, b"trailend");
-            *payload.last_mut().unwrap() = 1;
-            assert!(
+        // one literal followed by 31 repeats, then a match 32 bytes back.
+        for trailing in [8u32, 15, 16, 17] {
+            let suffix = &b"trailendtrailend!"[..trailing as usize];
+            for len in [15, 16, 17, 23, 24, 25, 31, 32, 33] {
+                let mut payload = [2, trailing + 1, trailing + 2, 3, 3, 3, 1]
+                    .into_iter()
+                    .flat_map(u32::to_be_bytes)
+                    .collect::<Vec<_>>();
+                payload.extend_from_slice(b"\x01a");
+                payload.extend_from_slice(suffix);
+                payload.extend_from_slice(&[1, 1, 0]);
+                payload.extend_from_slice(&[1, 28, len - 3]);
+                payload.extend_from_slice(&[1, 0, 8]);
+                payload.push(0);
+                let mut raw = vec![0x55; 32 + usize::from(len) + suffix.len()];
                 Decoder::default()
                     .decode(&payload, &mut raw, false)
-                    .is_err()
-            );
+                    .unwrap();
+                let (matches, tail) = raw.split_at(raw.len() - suffix.len());
+                assert!(matches.iter().all(|&b| b == b'a'));
+                assert_eq!(tail, suffix);
+                *payload.last_mut().unwrap() = 1;
+                assert!(
+                    Decoder::default()
+                        .decode(&payload, &mut raw, false)
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn short_matches_can_end_at_or_cross_the_history_boundary() {
+        let literals = b"abcdefghijklmnop0123456789abcdefghijklmnopqrstuv";
+        for offset in 3u8..=16 {
+            for len in 3..=17 {
+                let mut payload = [1u32, 48, 49, 2, 2, 2, 1]
+                    .into_iter()
+                    .flat_map(u32::to_be_bytes)
+                    .collect::<Vec<_>>();
+                payload.push(1);
+                payload.extend_from_slice(literals);
+                // 16 literals use four zero bits. the offset follows.
+                let width = offset.ilog2() as u8;
+                let extra = (offset - (1 << width)) << 4;
+                payload.extend_from_slice(&[0, 16, 0, len - 3, 0, 3 + width, extra]);
+                let mut expected = literals[..16].to_vec();
+                for _ in 0..len {
+                    expected.push(expected[expected.len() - usize::from(offset)]);
+                }
+                expected.extend_from_slice(&literals[16..]);
+                let mut raw = vec![0x55; expected.len()];
+                Decoder::default()
+                    .decode(&payload, &mut raw, false)
+                    .unwrap();
+                assert_eq!(raw, expected);
+            }
         }
     }
 
