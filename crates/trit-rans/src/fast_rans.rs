@@ -199,11 +199,13 @@ fn read_table(bytes: &mut &[u8]) -> Result<[u32; TOTAL as usize], Error> {
             }
             value
         };
-        let end = start + stored + 1;
+        // the stream stores freq - 1. undo it once per symbol in the table.
+        let freq = stored + 1;
+        let end = start + freq;
         let slots = table
             .get_mut(start as usize..end as usize)
             .ok_or(Error::Corrupt)?;
-        let entry = (stored << (PROB_BITS + 8)) | u32::from(sym);
+        let entry = (freq << (PROB_BITS + 8)) | u32::from(sym);
         for (delta, slot) in slots.iter_mut().enumerate() {
             *slot = entry | ((delta as u32) << 8);
         }
@@ -219,7 +221,7 @@ fn read_table(bytes: &mut &[u8]) -> Result<[u32; TOTAL as usize], Error> {
 fn decode_entry(state: &mut u32, table: &[u32; TOTAL as usize]) -> u8 {
     let entry = table[(*state & (TOTAL - 1)) as usize];
     let delta = (entry >> 8) & (TOTAL - 1);
-    let freq = (entry >> (PROB_BITS + 8)) + 1;
+    let freq = entry >> (PROB_BITS + 8);
     *state = freq * (*state >> PROB_BITS) + delta;
     entry as u8
 }
@@ -237,12 +239,12 @@ fn decode_symbol(
 
 #[inline]
 fn renorm_buffered(state: &mut u32, buffer: &mut u64) -> usize {
-    // At most two bytes per symbol. Read the next bytes at the top
-    // of a big-endian word so the compiler need not swap each pair.
+    // append two candidate bytes, then shift off the ones we don't need.
+    // the buffer advances by exactly zero, one or two bytes.
     let count = usize::from(*state < LOWER) + usize::from(*state < (LOWER >> 8));
     let bits = count * 8;
-    let next = (*buffer >> 48) as u32 >> (16 - bits);
-    *state = (*state << bits) | next;
+    let joined = (u64::from(*state) << 16) | (*buffer >> 48);
+    *state = (joined >> (16 - bits)) as u32;
     *buffer <<= bits;
     count
 }
@@ -336,6 +338,21 @@ pub fn decode_bytes(payload: &[u8], len: usize, output: &mut Vec<u8>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_decode_table_preserves_the_full_frequency_range() {
+        // the stream encodes 1024 as 1023, but the table needs 11 bits for it.
+        let table = read_table(&mut [0, 42, 0x83, 0xff].as_slice()).unwrap();
+        for mut state in [LOWER, LOWER + 1, UPPER - 1] {
+            let original = state;
+            assert_eq!(decode_entry(&mut state, &table), 42);
+            assert_eq!(state, original);
+        }
+        let table = read_table(&mut [1, 42, 0, 43, 0x83, 0xfe].as_slice()).unwrap();
+        let mut state = LOWER;
+        assert_eq!(decode_entry(&mut state, &table), 42);
+        assert_eq!(state, LOWER >> PROB_BITS);
+    }
 
     #[test]
     fn backward_renorm_writes_only_the_bytes_consumed_by_the_decoder() {

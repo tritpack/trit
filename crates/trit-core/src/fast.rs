@@ -211,48 +211,46 @@ pub(super) fn encode_length(value: usize, limit: usize, bits: &mut BitWriter<'_>
 
 pub(super) struct BitReader<'a> {
     bytes: &'a [u8],
-    buf: u64,
-    count: u32,
+    // bits already consumed in the first byte (0..=7)
+    skip: u32,
 }
 
 impl<'a> BitReader<'a> {
     pub(super) fn new(bytes: &'a [u8]) -> Self {
-        Self {
-            bytes,
-            buf: 0,
-            count: 0,
-        }
+        Self { bytes, skip: 0 }
     }
 
     pub(super) fn is_finished(&self) -> bool {
-        self.bytes.is_empty() && self.count < 8 && self.buf == 0
+        // only zero padding in a partially consumed byte may remain.
+        match self.bytes {
+            [] => self.skip == 0,
+            [last] => self.skip != 0 && last >> self.skip == 0,
+            _ => false,
+        }
     }
 
     pub(super) fn value(&mut self, width: u32) -> io::Result<usize> {
         if width > u32::from(MAX_CHUNK_LOG2) {
             return Err(invalid("invalid fast chunk sequence code"));
         }
-        if self.count < width {
-            if let Some((word, rest)) = self.bytes.split_first_chunk::<4>() {
-                self.bytes = rest;
-                self.buf |= u64::from(u32::from_le_bytes(*word)) << self.count;
-                self.count += 32;
-            } else {
-                while self.count < width {
-                    let (&byte, rest) = self
-                        .bytes
-                        .split_first()
-                        .ok_or_else(|| invalid("truncated fast chunk extra bits"))?;
-                    self.bytes = rest;
-                    self.buf |= u64::from(byte) << self.count;
-                    self.count += 8;
-                }
+        // even at bit 7, a 22-bit field fits in a four-byte window.
+        // advance by whole bytes and leave any partial byte in the slice.
+        const { assert!(MAX_CHUNK_LOG2 + 7 <= 32) }
+        let end = self.skip + width;
+        let word = if let Some(word) = self.bytes.first_chunk::<4>() {
+            u32::from_le_bytes(*word)
+        } else {
+            if end as usize > self.bytes.len() * 8 {
+                return Err(invalid("truncated fast chunk extra bits"));
             }
-        }
-        let base = 1 << width;
-        let value = base | (self.buf & (base - 1));
-        self.buf >>= width;
-        self.count -= width;
+            let mut last = [0; 4];
+            last[..self.bytes.len()].copy_from_slice(self.bytes);
+            u32::from_le_bytes(last)
+        };
+        let base = 1u32 << width;
+        let value = base | ((word >> self.skip) & (base - 1));
+        self.bytes = &self.bytes[(end / 8) as usize..];
+        self.skip = end % 8;
         Ok(value as usize)
     }
 
@@ -311,11 +309,7 @@ pub(crate) fn decode(payload: &[u8], raw: &mut [u8]) -> io::Result<()> {
     let ll_codes = decode_stream(ll, num_sequences)?;
     let ml_codes = decode_stream(ml, num_sequences)?;
     let of_codes = decode_stream(of, num_sequences)?;
-    let mut bits = BitReader {
-        bytes: extra,
-        buf: 0,
-        count: 0,
-    };
+    let mut bits = BitReader::new(extra);
     let mut literals = literals.as_slice();
     let mut dst = 0;
     for ((ll, ml), of) in ll_codes.into_iter().zip(ml_codes).zip(of_codes) {
@@ -340,7 +334,7 @@ pub(crate) fn decode(payload: &[u8], raw: &mut [u8]) -> io::Result<()> {
     if literals.len() != raw.len() - dst {
         return Err(invalid("invalid fast chunk trailing literals"));
     }
-    if !bits.bytes.is_empty() || bits.count >= 8 || bits.buf != 0 {
+    if !bits.is_finished() {
         return Err(invalid("unused fast chunk extra bits"));
     }
     raw[dst..].copy_from_slice(literals);
@@ -367,6 +361,41 @@ fn copy_match(raw: &mut [u8], src: usize, dst: usize, len: usize, offset: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_bits_at_every_alignment_and_tail_length() {
+        for skip in 0..8 {
+            for width in 0..=u32::from(MAX_CHUNK_LOG2) {
+                let base = 1u32 << width;
+                let value = 0x35_a6b7 & (base - 1);
+                let word = (value << skip) | ((1 << skip) - 1);
+                let bytes = word.to_le_bytes();
+                let used = (skip + width).div_ceil(8) as usize;
+                for len in 0..=bytes.len() {
+                    let mut reader = BitReader::new(&bytes[..len]);
+                    let result = reader.value(skip).and_then(|_| reader.value(width));
+                    if len < used {
+                        assert!(result.is_err());
+                    } else {
+                        assert_eq!(result.unwrap(), (base | value) as usize);
+                        assert_eq!(reader.is_finished(), len == used);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extra_bits_reject_nonzero_padding_and_oversized_codes() {
+        for width in 1..8 {
+            let bytes = [1u8 << width];
+            let mut reader = BitReader::new(&bytes);
+            assert_eq!(reader.value(width).unwrap(), 1 << width);
+            assert!(!reader.is_finished());
+        }
+        let mut reader = BitReader::new(&[0; 4]);
+        assert!(reader.value(u32::from(MAX_CHUNK_LOG2) + 1).is_err());
+    }
 
     #[test]
     fn extra_bits_match_lsb_first_packing_at_every_word_boundary() {

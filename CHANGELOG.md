@@ -26,6 +26,8 @@ v1.6.0 reads your old archives. to share a file with someone on v1.5.0, use
   old search.
 - trit packs extra bits four bytes at a time and copies short matches
   in larger blocks when there's room.
+- extraction reads lengths and offsets from a four-byte window. fast mode
+  also unpacks each rans frequency once per table.
 - spare workers can help with checksums and independent streams in a chunk.
   arm64 also gets faster checksums and model prediction.
 - baseline uses smaller tables. archival mode checks three parts of a chunk
