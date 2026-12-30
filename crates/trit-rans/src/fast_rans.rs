@@ -239,12 +239,17 @@ fn decode_symbol(
 
 #[inline]
 fn renorm_buffered(state: &mut u32, buffer: &mut u64) -> usize {
-    // append two candidate bytes, then shift off the ones we don't need.
-    // the buffer advances by exactly zero, one or two bytes.
+    // a state takes zero, one or two bytes from the top of the buffer.
     let count = usize::from(*state < LOWER) + usize::from(*state < (LOWER >> 8));
     let bits = count * 8;
-    let joined = (u64::from(*state) << 16) | (*buffer >> 48);
-    *state = (joined >> (16 - bits)) as u32;
+    if cfg!(target_arch = "aarch64") {
+        // arm64 can join the two words in one extr instruction.
+        let joined = (u64::from(*state) << 16) | (*buffer >> 48);
+        *state = (joined >> (16 - bits)) as u32;
+    } else {
+        let next = (*buffer >> 48) as u32 >> (16 - bits);
+        *state = (*state << bits) | next;
+    }
     *buffer <<= bits;
     count
 }
